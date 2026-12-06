@@ -35,6 +35,19 @@ interface PageSelection {
   segments: TextSegment[];
 }
 
+/**
+ * 选区落点快照 — 供 AI 面板「写入批注」延迟落点。
+ * 面板打开后焦点转移、选区塌缩，点按钮时已读不到选区，只能在打开前抓一份。
+ * 与 FleurEPUB 的 aiAnnotSeed（CFI + 文本）对应。
+ */
+export interface AIAnnotationAnchor {
+  text: string;
+  page: number;
+  endPage?: number;
+  pages: PageSelection[];
+  filePath?: string | null;
+}
+
 /** 选区快照 — mouseup 时构建，右键时优先用活选区重建、其次用快照 */
 interface SelectionSnapshot {
   text: string;
@@ -191,7 +204,7 @@ export class PDFPatcher {
    *      （350ms 宽限期用来避开「刚弹出就收到 collapse」的收尾竞态）。
    */
   /**
-   * 去抖时长。0.5 是 300ms（FleurEPUB 同构），0.6.0 真机（小米平板）反馈：
+   * 去抖时长。0.5 是 300ms（FleurEPUB 同构），0.6.0 真机（平板真机）反馈：
    * 菜单弹出来的时候，系统选区两端的拖拽滑杆还没就位 —— 滑杆比选区文字晚出现，
    * 而菜单先弹，观感就是「太快了」。Android 上滑杆出现没有可监听的事件，
    * 只能把去抖放宽到 600ms 给它留时间。拖动选择手柄期间 selectionchange
@@ -275,6 +288,10 @@ export class PDFPatcher {
   private restoreTimer: number | null = null;
   private pdfViewerObserver: MutationObserver | null = null;
   private pdfResizeObserver: ResizeObserver | null = null;
+  /** body 级「PDF 容器出现」观察器。必须持有引用并在 uninstall 断开：
+   *  此前是裸观察器，插件每次重载都会留下一个僵尸实例，任何 DOM 变动都会把它的
+   *  viewer 观察器重新挂上 → 旧实例继续跑恢复，同一批注被反复重画（气泡叠 2–3 个）。 */
+  private bodyObserver: MutationObserver | null = null;
   /** 当前排队中的 restore 目标路径（防止外部事件打断重试链） */
   private scheduledRestorePath: string | null = null;
   /** 「渲染完成」唤醒观察器：重试链给完预算后，textLayer 真正填充文本时再触发一轮恢复 */
@@ -360,12 +377,14 @@ export class PDFPatcher {
     );
 
     // 在 body 上监听 PDF viewer 容器出现
+    this.bodyObserver?.disconnect();
     const bodyWatcher = new MutationObserver(() => {
-      if (this.currentPagePath && document.querySelector('.pdf-viewer, .pdf-scroll-container, .pdf-container, .pdfViewer')) {
+      if (this.currentPagePath && this.getPdfContainer()) {
         this.startPdfViewerWatcher();
       }
     });
     bodyWatcher.observe(document.body, { childList: true, subtree: true });
+    this.bodyObserver = bodyWatcher;
   }
 
   private stopPdfViewerWatcher() {
@@ -384,7 +403,10 @@ export class PDFPatcher {
   private startPdfViewerWatcher() {
     this.stopPdfViewerWatcher();
 
-    const container = document.querySelector('.pdf-viewer, .pdf-scroll-container, .pdf-container, .pdfViewer');
+    // 必须按当前 PDF 文件定位容器：多开 PDF 时全局取到的是另一份文档的容器，
+    // 观察器会盯着错误的 DOM，本文件的页面新增/重建永远触发不了恢复。
+    const container = this.getPdfContainer()
+      ?? document.querySelector('.pdf-viewer, .pdf-scroll-container, .pdf-container, .pdfViewer');
     if (!container) return;
 
     this.pdfViewerObserver = new MutationObserver((mutations) => {
@@ -493,7 +515,10 @@ export class PDFPatcher {
 
   private armTextLayerWake(filePath: string) {
     this.stopTextLayerWake();
-    const container = document.querySelector('.pdf-viewer, .pdf-scroll-container, .pdf-container, .pdfViewer');
+    // 同 startPdfViewerWatcher：文本层唤醒器也必须盯本文件的容器，
+    // 否则多开 PDF 时会观察另一份文档，本文件晚渲染的文本层永远唤不醒恢复。
+    const container = this.getPdfContainer()
+      ?? document.querySelector('.pdf-viewer, .pdf-scroll-container, .pdf-container, .pdfViewer');
     if (!container) return;
     const fire = () => {
       this.stopTextLayerWake();
@@ -554,8 +579,11 @@ export class PDFPatcher {
   /** 诊断当前 PDF 的 DOM 结构（不依赖控制台，直接弹 Notice） */
   diagnose(): void {
     const file = this.plugin.app.workspace.getActiveFile();
-    const viewer = document.querySelector('.pdf-viewer, .pdf-scroll-container, .pdf-container, .pdfViewer');
-    const pages = Array.from(document.querySelectorAll('.page')) as HTMLElement[];
+    // 只统计当前 PDF 的容器：多开 PDF 时全局统计会把其他文档的页面算进来，
+    // 「第 29 页有两个」这类串页问题正是本诊断要能看出来的东西。
+    const container = this.getPdfContainer();
+    const viewer = container ?? document.querySelector('.pdf-viewer, .pdf-scroll-container, .pdf-container, .pdfViewer');
+    const pages = Array.from((container ?? document).querySelectorAll('.page')) as HTMLElement[];
     const withText = pages.filter(p => {
       const tl = p.querySelector('.textLayer');
       return tl && (tl.textContent || '').trim().length > 0;
@@ -566,6 +594,8 @@ export class PDFPatcher {
     lines.push(`文件：${file?.path ?? '（无活动文件）'}`);
     lines.push(`PDF 容器：${viewer ? '已找到' : '未找到'}`);
     lines.push(`.page 元素：${pages.length} 个（含文本 ${withText.length} 个）`);
+    const dupes = Array.from(new Set(nums.filter((n, i) => nums.indexOf(n) !== i)));
+    if (dupes.length > 0) lines.push(`⚠️ 本容器内重复页码：${dupes.slice(0, 10).join('，')}`);
     lines.push(`页码属性：${nums.length ? nums.slice(0, 20).join('，') : '⚠️ 无 data-page-number'}`);
 
     const sel = window.getSelection();
@@ -861,10 +891,11 @@ export class PDFPatcher {
       const e = this.pageNumber(ep);
       if (s && e) return { start: Math.min(s, e), end: Math.max(s, e) };
     }
-    // 端点定位失败 → 扫描页面交集
+    // 端点定位失败 → 扫描页面交集（限定当前 PDF：多开时全局扫描会混入其他文档的页码）
     let min = Infinity;
     let max = -Infinity;
-    document.querySelectorAll('.page').forEach((p) => {
+    const scanScope: ParentNode = this.getPdfContainer() ?? document;
+    scanScope.querySelectorAll('.page').forEach((p) => {
       const el = p as HTMLElement;
       try {
         if (range.intersectsNode(el)) {
@@ -912,8 +943,11 @@ export class PDFPatcher {
    */
   private getSelectionPages(range: Range, startPage: number, endPage: number): PageSelection[] {
     const result: PageSelection[] = [];
+    // 选区所在的 PDF 视图（按节点自身定位，不依赖 currentPagePath：
+    // 分屏/后台标签里选中文字时，活动文件可能已经不是这份 PDF，按全局找会命中别的文档）
+    const scope = this.scopeForNode(range.startContainer);
     for (let p = startPage; p <= endPage; p++) {
-      const pageEl = this.findPageByNumber(p);
+      const pageEl = scope.querySelector(`.page[data-page-number="${p}"]`) as HTMLElement | null;
       if (!pageEl) continue;
       const textLayer = pageEl.querySelector('.textLayer') as HTMLElement | null;
       if (!textLayer) continue;
@@ -1142,9 +1176,53 @@ export class PDFPatcher {
     );
   }
 
-  /** 根据页码查找页面元素 */
+  /**
+   * 当前 PDF 文件的视图容器。
+   *
+   * 多标签页并存时每份 PDF 都有自己的「第 29 页」，`.page[data-page-number]` 全局
+   * 唯一性不成立：document 级查找会命中**别的 PDF** 的同页码页面（通常是空文本层），
+   * 于是批注恢复永远等不到文本、选区也定位不到 —— 表现就是「批注无高亮，正文也
+   * 高亮不了」，关掉其他 PDF 又恢复正常。所有页面查找必须先收敛到本文件的容器。
+   */
+  private getPdfContainer(): HTMLElement | null {
+    // 插件刚加载 / 热重载时 currentPagePath 还没被 file-open 事件填上（PDF 已经开着，
+    // 不会有新事件），此时用活动文件兜底，否则又会退回全局查找踩同一个坑。
+    let path = this.currentPagePath;
+    if (!path) {
+      const active = this.plugin.app.workspace.getActiveFile();
+      if (active?.extension === 'pdf') {
+        path = active.path;
+        this.currentPagePath = path;
+      }
+    }
+    if (!path) return null;
+    try {
+      const leaves = this.plugin.app.workspace.getLeavesOfType('pdf');
+      for (const leaf of leaves) {
+        const view = leaf.view as unknown as { file?: { path?: string }; containerEl?: HTMLElement };
+        if (view?.file?.path !== path) continue;
+        const el = view.containerEl;
+        if (el && el.isConnected) return el;
+      }
+    } catch {
+      // 视图未就绪 / 非 PDF 视图：退回全局查找
+    }
+    return null;
+  }
+
+  /** 节点所在的 PDF 视图作用域：优先节点自己的 leaf，兜底当前 PDF 容器，最后才是 document */
+  private scopeForNode(node: Node | null): ParentNode {
+    const el = node?.nodeType === Node.TEXT_NODE
+      ? (node as Text).parentElement
+      : (node as HTMLElement | null);
+    const leaf = el?.closest?.('.workspace-leaf-content');
+    return leaf ?? this.getPdfContainer() ?? document;
+  }
+
+  /** 根据页码查找页面元素（限定在当前 PDF 的容器内） */
   private findPageByNumber(pageNum: number): HTMLElement | null {
-    const pages = document.querySelectorAll('.page');
+    const scope: ParentNode = this.getPdfContainer() ?? document;
+    const pages = scope.querySelectorAll('.page');
     for (const page of Array.from(pages)) {
       const num = parseInt(page.getAttribute('data-page-number') || '0');
       if (num === pageNum) return page as HTMLElement;
@@ -1358,7 +1436,7 @@ export class PDFPatcher {
     askBtn.title = '询问AI';
     iconAI(askBtn);
     askBtn.addEventListener('click', () => {
-      this.askAI(text, '请回答关于这段内容的问题', _x, _y);
+      this.askAI(text, '请回答关于这段内容的问题', _x, _y, { text, page: pageNum, endPage, pages, filePath });
       close();
     });
 
@@ -1398,7 +1476,7 @@ export class PDFPatcher {
       iconTranslate(translateBtn);
       translateBtn.addEventListener('click', () => {
         close();
-        this.askAITranslate(text, _x, _y);
+        this.askAITranslate(text, _x, _y, { text, page: pageNum, endPage, pages, filePath });
       });
     }
 
@@ -1953,6 +2031,9 @@ export class PDFPatcher {
     // 同一区域反复重建造成闪烁。同 id 且仍在 DOM 的直接跳过；
     // 已脱离 DOM 的死引用顺手清出数组，允许重建。
     if (annId) {
+      // 先看 DOM：插件重载 / 热重载后会话数组是空的，上一实例画的气泡却还挂在页面上，
+      // 只靠数组守卫会在同一锚点再追加一个（实测叠成 2–3 个气泡）。
+      if (pageEl.querySelector(`.fleur-comment-bubble[data-ann-id="${annId}"]`)) return;
       for (let i = this.commentBubbles.length - 1; i >= 0; i--) {
         if (this.commentBubbles[i].el.dataset?.['annId'] !== annId) continue;
         if (this.commentBubbles[i].el.isConnected) return;
@@ -2243,14 +2324,63 @@ export class PDFPatcher {
   //  AI
   // ════════════════════════════════════════════
 
-  private askAI(text: string, _prompt: string, anchorX?: number, anchorY?: number) {
-    const panel = new AIChatPanel(this.plugin, text, 'explain');
+  private askAI(text: string, _prompt: string, anchorX?: number, anchorY?: number, anchor?: AIAnnotationAnchor) {
+    const panel = new AIChatPanel(this.plugin, text, 'explain', undefined, anchor);
     panel.open(anchorX, anchorY);
   }
 
-  private askAITranslate(text: string, anchorX?: number, anchorY?: number) {
-    const panel = new AIChatPanel(this.plugin, text, 'translate');
+  private askAITranslate(text: string, anchorX?: number, anchorY?: number, anchor?: AIAnnotationAnchor) {
+    const panel = new AIChatPanel(this.plugin, text, 'translate', undefined, anchor);
     panel.open(anchorX, anchorY);
+  }
+
+  /**
+   * AI 面板「写入批注」：把 AI 回答写为打开面板时捕获选段上的高亮批注
+   * （与 FleurEPUB 的 saveAIAnnotation 对齐）。颜色跟随设置里的首个高亮色，
+   * 落盘后立即画高亮 + 气泡，并刷新侧边栏。
+   */
+  async writeAIAnnotation(anchor: AIAnnotationAnchor, comment: string): Promise<boolean> {
+    const body = comment.trim();
+    if (!body) return false;
+
+    const path = anchor.filePath ?? this.plugin.app.workspace.getActiveFile()?.path;
+    if (!path) { new Notice('未找到当前文件'); return false; }
+
+    const color = this.plugin.settings.highlightColors[0] || '#D4A017';
+    const annId = this.plugin.generateId();
+    await this.plugin.store.addAnnotation(path, {
+      id: annId,
+      type: 'comment',
+      page: anchor.page,
+      endPage: anchor.endPage,
+      text: anchor.text,
+      color,
+      comment: body,
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+      pos: computeSelectionPos(anchor.pages),
+    });
+
+    try {
+      // 面板打开期间 PDF 可能已重渲染：segments 失效时 styleAllPages 会按页内文本重定位
+      const styleFn = (el: HTMLElement) => {
+        el.setCssStyles({ background: color });
+        el.addClass('fleur-highlight');
+        el.dataset['annId'] = annId;
+      };
+      let styled = this.styleAllPages(anchor.pages, styleFn);
+      if (styled.length === 0) {
+        styled = this.deepFallback(anchor.text, anchor.page, anchor.endPage, styleFn);
+      }
+      const first = styled[0];
+      const pageEl = first?.closest<HTMLElement>('.page') ?? null;
+      if (first && pageEl) this.addCommentBubble(body, first, pageEl, annId);
+    } catch {
+      // 数据已落盘，渲染失败可由命令「重新渲染标注」恢复
+    }
+
+    void this.plugin.getSidebar()?.refresh(path);
+    return true;
   }
 
   // ════════════════════════════════════════════
@@ -2848,6 +2978,10 @@ export class PDFPatcher {
     }
     this.hideContextMenu();
     this.stopPdfViewerWatcher();
+    if (this.bodyObserver) {
+      this.bodyObserver.disconnect();
+      this.bodyObserver = null;
+    }
     this.commentBubbles.forEach(b => b.el.remove());
     this.commentBubbles = [];
   }

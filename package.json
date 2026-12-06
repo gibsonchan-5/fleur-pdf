@@ -1,6 +1,6 @@
 {
 	"name": "fleur-pdf",
-	"version": "1.9.3",
+	"version": "1.9.4",
 	"description": "智能 PDF 阅读与标注插件",
 	"main": "main.js",
 	"scripts": {
@@ -25,7 +25,6 @@
 		"typescript": "4.7.4"
 	},
 	"dependencies": {
-		"monkey-around": "^3.0.0",
 		"tesseract.js": "^5.1.1"
 	}
 }

@@ -147,6 +147,53 @@ Stylus ink is rendered on the plugin's own overlay canvases and persisted in a s
   vault paths, account details, or API keys. Both files are safe to delete at any time, and the
   recorder only runs between the two invocations of that command.
 
+## 🔒 Privacy & Data
+
+FleurPDF has **no telemetry, no analytics, no crash reporting and no server of its own**. The table
+below is the complete list of everything that can leave your device; everything else stays in your
+vault.
+
+### What can leave your device
+
+| Destination | When it happens | What is sent | Default |
+| --- | --- | --- | --- |
+| The AI endpoint you configure (DeepSeek / OpenAI / Zhipu / Moonshot / custom Base URL) | You click **AI annotation**, **Ask AI** or **Translate** | The **selected text** plus the built-in prompt — never the whole document, never the file path | Base URL points at DeepSeek but the API key is empty, so nothing is sent until you add a key |
+| Your own vision endpoint (Settings → Screenshot & OCR) | You **explicitly** run *Vision model extraction* on a screenshot | The cropped page image plus one extraction instruction | Empty by default → the channel is unavailable |
+| `dict.youdao.com` (default dictionary source) | You look up a word from the selection toolbar | **Only the word / phrase** (the audio URL carries the same word) | On — *Dictionary source* = Youdao |
+| `api.dictionaryapi.dev` | Same, after switching the source to Free Dictionary | Only the word | Off (Youdao is the default) |
+| `cdn.jsdelivr.net` | First use after you enable **Local OCR** | GET only — the version-pinned tesseract.js worker + WASM kernel (~9.4 MB), cached in the plugin folder | OCR is off by default |
+| `tessdata.projectnaptha.com` (or your configured source) | Same first use | GET only — language data (`.traineddata.gz`), cached for offline use | — |
+
+Notes:
+
+- **Local OCR runs entirely on your machine.** Screenshots and recognised text are never uploaded by
+  the OCR path; the dedicated declaration is in [Screenshot & OCR](#screenshot--ocr-network-behaviour-declaration).
+- **AI requests can be retried on another transport** — the plugin falls back across four transports
+  before giving up, so the same selection may be transmitted more than once, but only to the endpoint
+  you configured.
+- **Plain-HTTP endpoints are tolerated**: a host typed without a scheme is completed to `http://`.
+  Use an `https://` endpoint unless you control the network.
+- **Annotations, sticky notes, ink, the wordbook and cross-device sync never leave your vault** —
+  those features only read and write JSON copies inside it.
+- The plugin reads your system proxy configuration in order to honour it, and reports it nowhere.
+
+### What is stored locally
+
+| Location | Content | Visible in vault |
+| --- | --- | --- |
+| `<config dir>/plugins/fleur-pdf/data/ann-<hash>.json` | Highlighted text, comments, colour, the PDF's vault-relative path, deletion tombstones | No (config folder, not indexed) |
+| `<config dir>/plugins/fleur-pdf/data/notes-<hash>.json` | Sticky-note text and position | No |
+| `<config dir>/plugins/fleur-pdf/data.json` | Settings and wordbook. API keys land here **only** if you switch the key store away from the system keychain | No |
+| `FleurPDF/data/annotations/`, `FleurPDF/data/ink/`, `FleurPDF/data/wordbook.json` | Copies used when the optional cross-device toggles are on. **File names include the PDF's base name**; the copies are indexed by Obsidian and carried by whatever sync you use | Yes — only after you enable those toggles |
+| `FleurPDF/ink-debug.json` / `.md` | Pointer/touch event log plus a small metadata header (start time, platform, screen size, pixel ratio, touch-point count — no text, no file names), written only while the recorder command runs | Yes — opt-in |
+| Plugin folder `tesseract/` | Downloaded OCR engine and language data | No |
+
+### API keys
+
+Keys are stored in Obsidian's system keychain (`SecretStorage`) by default, so they never travel with
+the vault. Only if you explicitly pick "data.json" as the key store are they written in clear text
+into `data.json` (the settings page warns you); switching back removes the plain-text copy.
+
 ## 📖 Usage Guide
 
 ### Basic Annotations
@@ -389,6 +436,48 @@ PDF、每次批注落盘、检测到副本变更；编辑冲突按修改时刻�
   被按到的元素 class，以及若干计数（当前挂着几页覆盖层、多少笔迹、笔的粗细与透明度、掉帧毫秒数）。
   记录内容**不包括**：PDF 文字、笔记正文、文件名、vault 路径、账号信息、API Key。
   两个文件随时可以整篇删除，且记录器只在该命令运行期间工作。
+
+## 🔒 隐私与数据
+
+FleurPDF **没有遥测、没有统计、没有崩溃上报，也没有任何自建服务器**。下表是「可能离开本机」
+的全部内容，除此之外的数据都只在你的 vault 里。
+
+### 可能外发的内容
+
+| 目标 | 触发条件 | 发送内容 | 默认状态 |
+| --- | --- | --- | --- |
+| 你配置的 AI 端点（DeepSeek / OpenAI / 智谱 / Moonshot / 自定义 Base URL） | 点击 **AI 批注**、**询问 AI** 或 **翻译** | **选中的文本** + 内置提示词；不含全文、不含文件路径 | Base URL 指向 DeepSeek，但 API Key 为空，未配置密钥时不会发请求 |
+| 你自己填的视觉端点（设置 → 截图与 OCR） | 你**主动**对截图执行「视觉模型提取」 | 截取的页面区域图片 + 一句提取指令 | 默认空 → 该通道不可用 |
+| `dict.youdao.com`（默认词典源） | 从选区工具条查词 | **只有那个单词 / 短语**（音频 URL 也只带该词） | 开（词典源 = 有道） |
+| `api.dictionaryapi.dev` | 同上，切到 Free Dictionary 源时 | 只有单词 | 关（默认有道） |
+| `cdn.jsdelivr.net` | 开启「本地 OCR」后首次使用 | 仅 GET：下载版本锁定的 tesseract.js worker + WASM 内核（约 9.4 MB），缓存在插件目录 | OCR 默认关 |
+| `tessdata.projectnaptha.com`（或你改的源） | 同上首次使用 | 仅 GET：语言包 `.traineddata.gz`，缓存后完全离线 | — |
+
+补充说明：
+
+- **本地 OCR 全部在本机完成**：截图与识别结果不会经 OCR 通道上传；截图面板的完整网络说明见英文
+  章节 *Screenshot & OCR (network behaviour declaration)*。
+- **AI 请求可能重试**：插件会依次尝试四条传输通道，失败才切换，因此同一段文本可能被发送多次，
+  但始终只发往你配置的那个端点。
+- **容忍明文 HTTP**：只填主机名时会被补成 `http://`；除非网络完全可信，请填 `https://` 地址。
+- **批注、便签、笔迹、生词本、跨设备同步都只在本 vault 内读写**，不会上传到任何第三方。
+- 插件会读取系统代理配置以便沿用，但不会把它上报到任何地方。
+
+### 本地落盘位置
+
+| 路径 | 内容 | 是否在 vault 中可见 |
+| --- | --- | --- |
+| `<配置目录>/plugins/fleur-pdf/data/ann-<哈希>.json` | 高亮文本、注释、颜色、PDF 的 vault 相对路径、删除墓碑 | 否（配置目录，不进索引） |
+| `<配置目录>/plugins/fleur-pdf/data/notes-<哈希>.json` | 便签正文与坐标 | 否 |
+| `<配置目录>/plugins/fleur-pdf/data.json` | 设置与生词本；**仅当**你把密钥存储切到「data.json」时才含明文密钥 | 否 |
+| `FleurPDF/data/annotations/`、`FleurPDF/data/ink/`、`FleurPDF/data/wordbook.json` | 开启跨设备同步后才生成的副本。**文件名含 PDF 基名**，会被 Obsidian 索引并随你的同步工具走 | 是（仅在你开启对应开关后） |
+| `FleurPDF/ink-debug.json` / `.md` | 手写诊断事件流 + 少量元信息（开始时间、平台、屏幕尺寸、像素比、触点数量；不含正文与文件名），只在运行诊断命令期间写入 | 是（手动开启） |
+| 插件目录 `tesseract/` | 下载的 OCR 引擎与语言包 | 否 |
+
+### 密钥
+
+API Key 默认存放在 Obsidian 的系统钥匙串（`SecretStorage`），因此不会随 vault 同步。只有你主动
+把密钥存储切到「data.json」时才会以明文写入（设置页会提示）；切回系统钥匙串时会删除明文副本。
 
 ## 📖 使用指南
 

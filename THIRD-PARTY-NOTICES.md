@@ -8,6 +8,7 @@ All are licensed under the **Apache License, Version 2.0** (reproduced below).
 | tesseract.js (v5.x) | Local OCR main-thread library (bundled into `main.js` at build time) | Apache-2.0 | https://github.com/naptha/tesseract.js |
 | tesseract.js-core (v5.x) | WASM inference kernel. **Not shipped in the release package** — fetched on demand, version-pinned, see below | Apache-2.0 | https://github.com/naptha/tesseract.js-core |
 | tessdata / tessdata_fast | OCR language data (`chi_sim`, `eng`), downloaded on first use from a user-configured source and cached locally | Apache-2.0 | https://github.com/tesseract-ocr/tessdata |
+| pdf.js (Mozilla Foundation) | CSS for the annotation-editor layers, adapted from PDF.js and inlined into `styles.css` (upstream copyright header kept in place) | Apache-2.0 | https://github.com/mozilla/pdf.js |
 
 ## Privacy & network behaviour
 
@@ -30,6 +31,13 @@ All are licensed under the **Apache License, Version 2.0** (reproduced below).
 - API keys are stored in the system keychain via Obsidian's `SecretStorage` API by
   default, and are only written to `data.json` if the user switches the storage
   location to "data.json" in the settings.
+- Beyond the configured AI endpoint and the OCR assets above, the only outbound
+  requests are dictionary lookups: the built-in dictionary sources (Youdao —
+  the default — and `dictionaryapi.dev`) receive **only the word or phrase being
+  looked up**. No document text, file name or vault path is ever attached.
+- The plugin has no telemetry, no analytics, no crash reporting and no server of
+  its own. Annotations, ink, notes, the wordbook and the optional cross-device
+  sync copies are read and written inside the user's own vault only.
 
 ## Apache License, Version 2.0
 

@@ -1134,6 +1134,22 @@ body.fleur-pdf-native-mobile .fleur-comment-bubble.is-open .fleur-comment-bubble
   box-decoration-break: clone;
 }
 
+/* 高亮「发灰」的根因修复。
+   Obsidian 内置 PDF 样式对 .pdf-container .textLayer 设了 opacity: 0.2
+   （并带 mix-blend-mode: multiply）。本插件的高亮是 textLayer 内 span 的
+   background，整层按 20% 合成后，无论色板取多饱和的色，落到纸上都是一层
+   发白的浅色 —— 这是「高亮颜色很暗淡」的唯一原因，与色值本身无关。
+   只在含本插件标注（高亮 / 划线）的页面上把该层恢复到不透明，其余页面保持
+   Obsidian 原样；选区底色同步降到 20%，否则选字会变成不透明主题色块盖住正文。
+   划线走 text-decoration，同样受这层透明度影响，一并纳入。 */
+.page:has(.fleur-highlight, .fleur-underline) > .textLayer {
+  opacity: 1;
+}
+
+.page:has(.fleur-highlight, .fleur-underline) > .textLayer ::selection {
+  background-color: color-mix(in srgb, hsl(var(--color-accent-hsl)) 20%, transparent);
+}
+
 .fleur-underline {
   text-underline-offset: 3px;
   -webkit-box-decoration-break: clone;
@@ -1922,7 +1938,7 @@ body.fleur-pdf-mobile.fleur-pdf-ink-active .textLayer {
 }
 
 /* ── 大小滑块（0.3.0：替代固定档位圆点） ──
-   0.4.0 小米平板反馈「滑块没有居中」：原 .row 用 align-items: center 但 row 自己是
+   0.4.0 平板真机反馈「滑块没有居中」：原 .row 用 align-items: center 但 row 自己是
    flex 子元素被父列拉伸到 pop 全宽，slider 顶左 + 数值顶右 → 视觉重心偏左。
    改为列向堆叠：滑块占满宽度在上，数值在下居中 —— 重心稳。 */
 body.fleur-pdf-mobile .fleur-pdf-ink-slider-row {
@@ -2426,7 +2442,7 @@ canvas.draw {
 }
 
 /* 选中态 —— 不画外框。
-   真机（小米平板 0.3.0）：手写时 pdf.js 会把刚画完的编辑器留在选择集里，
+   真机（平板真机 0.3.0）：手写时 pdf.js 会把刚画完的编辑器留在选择集里，
    outline: 1px solid Highlight 会让每一笔都带上系统高亮色描边；
    几笔相邻时用户看到的就是「一整片选区框把几笔串起来」。
    用户明确要求手写时不得出现选区框（要框选请用套索工具），故不设描边。 */
@@ -3954,7 +3970,7 @@ body.fleur-pdf-ink-marker .textLayer {
 /* ═══════════════════════════════════════════════════════════════════════
    手写笔迹：不显示任何「选中框 / 缩放手柄」
    ───────────────────────────────────────────────────────────────────────
-   真机（小米平板 0.3.0）实测：pdf.js 在 INK 模式下画完一笔会把编辑器留在
+   真机（平板真机 0.3.0）实测：pdf.js 在 INK 模式下画完一笔会把编辑器留在
    选择集里（unselectAll() 在编辑模式下不清选择集 —— 见 ink-engine.ts
    clearSelection 的注释），于是每一笔都带一圈 Highlight 描边；
    相邻几笔连起来看就是「一整片选区框把几笔串起来」。

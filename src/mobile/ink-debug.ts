@@ -3,7 +3,7 @@ import { Platform, TFile, type Plugin } from 'obsidian';
 /**
  * 手写断触真机诊断记录器。
  *
- * 背景：桌面探针能复现「pointercancel 后续写」路径，但小米平板真机仍断触，
+ * 背景：桌面探针能复现「pointercancel 后续写」路径，但平板真机真机仍断触，
  * 说明真机上发生的事不在已覆盖的分支里。三个待证假设：
  *   ① 硬件压感掉落 → 伪 pointerup（无 cancel），引擎正常提交导致笔画断开；
  *   ② 系统把事件整个吞掉（无 up 无 cancel），手势悬死；

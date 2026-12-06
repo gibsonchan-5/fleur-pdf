@@ -4,6 +4,7 @@
  */
 import { Notice, MarkdownRenderer } from 'obsidian';
 import type FleurPDFPlugin from './main';
+import type { AIAnnotationAnchor } from './patcher';
 import { AIService } from './ai-service';
 import { resolveSystemPrompt, resolveAskHint } from './ai-prompts';
 
@@ -75,6 +76,18 @@ function createSaveIcon(container: Node): void {
   createSvgEl(svg, 'polyline', { points: '7 3 7 8 15 8' });
 }
 
+/** 创建「写入批注」图标 SVG（气泡 + 加号） */
+function createAnnotateIcon(container: Node): void {
+  const svg = createSvgEl(container, 'svg', {
+    width: '14', height: '14', viewBox: '0 0 24 24',
+    fill: 'none', stroke: 'currentColor',
+    'stroke-width': '2', 'stroke-linecap': 'round', 'stroke-linejoin': 'round'
+  });
+  createSvgEl(svg, 'path', { d: 'M21 15a2 2 0 0 1-2 2H7l-4 4V5a2 2 0 0 1 2-2h14a2 2 0 0 1 2 2z' });
+  createSvgEl(svg, 'line', { x1: '12', y1: '7', x2: '12', y2: '13' });
+  createSvgEl(svg, 'line', { x1: '9', y1: '10', x2: '15', y2: '10' });
+}
+
 /** 安全地将 HTML 字符串渲染到元素中（用 DOMParser 替代 innerHTML） */
 function safeSetHTML(el: HTMLElement, html: string): void {
   const doc = new DOMParser().parseFromString(html, 'text/html');
@@ -134,7 +147,9 @@ export class AIChatPanel {
     private selectedText: string,
     private mode: 'explain' | 'translate' | 'image' = 'explain',
     /** image 模式的截图（PNG dataURL），作为首轮消息的多模态附件。 */
-    private imageDataUrl?: string
+    private imageDataUrl?: string,
+    /** 打开面板时的选区快照，供「写入批注」延迟落点（此时选区已塌缩） */
+    private anchor?: AIAnnotationAnchor
   ) {}
 
   open(anchorX?: number, anchorY?: number) {
@@ -527,6 +542,22 @@ export class AIChatPanel {
       });
     }
 
+    // 写入批注：与 FleurEPUB 对齐——把本轮回答写为顶部选段的高亮批注。
+    // 仅在有选区快照时出现（截图取字模式没有可锚定的正文选区）。
+    if (this.anchor) {
+      const annotateBtn = container.createEl('button');
+      annotateBtn.addClass('fleur-ai-action-btn');
+      annotateBtn.title = '写入批注';
+      createAnnotateIcon(annotateBtn);
+      annotateBtn.addEventListener('click', () => {
+        if (!this.rawMarkdown) { new Notice('还没有可写入的内容'); return; }
+        const anchor = this.anchor!;
+        void this.plugin.patcher.writeAIAnnotation(anchor, this.rawMarkdown)
+          .then((ok) => { if (ok) new Notice('已写入批注'); })
+          .catch(() => new Notice('写入批注失败'));
+      });
+    }
+
     // 保存笔记
     const saveBtn = container.createEl('button');
     saveBtn.addClass('fleur-ai-action-btn');
@@ -699,16 +730,16 @@ export class AIChatPanel {
     const file = this.plugin.app.workspace.getActiveFile();
     if (!file) { new Notice('请先打开 PDF 文件'); return; }
 
-    // 默认放 FleurReader 文件夹
-    const folder = 'FleurReader';
-    if (!this.plugin.app.vault.getAbstractFileByPath(folder)) {
+    // 导出位置跟随设置里的便签文件夹（默认 FleurPDF）；设为根目录时直接落在 vault 根
+    const folder = (this.plugin.settings.noteFolder ?? '').trim().replace(/^\/+|\/+$/g, '');
+    if (folder && !this.plugin.app.vault.getAbstractFileByPath(folder)) {
       await this.plugin.app.vault.createFolder(folder);
     }
 
     // 每次保存生成唯一文件名（带时间戳），允许多次保存
     const time = new Date().toLocaleString('zh-CN').replace(/[/: ]/g, '-').replace(/,/g, '');
     const noteName = `${file.basename} AI笔记 ${time}`;
-    const notePath = `${folder}/${noteName}.md`;
+    const notePath = folder ? `${folder}/${noteName}.md` : `${noteName}.md`;
 
     const noteContent = `> 导出时间：${new Date().toLocaleString('zh-CN')}
 

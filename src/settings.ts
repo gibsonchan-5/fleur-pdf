@@ -128,7 +128,7 @@ export interface FleurSettings {
    */
   rulerSide?: 'above' | 'below';
   /**
-   * 抬笔归并判定（治小米平板「写成了连笔」，只管移动端手写批注）。
+   * 抬笔归并判定（治平板真机「写成了连笔」，只管移动端手写批注）。
    *
    * true（默认）= 笔抬起后重新落下时，按抬笔前的末端速度、方向、悬停轨迹这些
    * 现场物理证据决定「那段该不该画」：判明确连续才连线，拿不准就归并但不落墨
@@ -236,7 +236,7 @@ export const DEFAULT_SETTINGS: FleurSettings = {
   highlightColors: ['#D4A017', '#2979C4', '#D32F2F'], // 深金、深蓝、深红
   underlineColor: '#6B0000', // 极深红
   showCommentBubbles: true,
-  noteFolder: 'FleurReader',
+  noteFolder: 'FleurPDF',
   sidebarPosition: 'right',
   sidebarDefaultOpen: true,
   annotationSort: 'time',
@@ -718,6 +718,11 @@ export class FleurSettingTab extends PluginSettingTab {
     for (const folder of this.app.vault.getAllFolders()) {
       folderSet.add(folder.path);
     }
+    // 已保存的值可能指向一个尚未创建的文件夹（默认导出文件夹要到首次导出时
+    // 才建目录），必须补进选项，否则下拉框匹配不到、显示成别的位置。
+    if (this.plugin.settings.noteFolder) {
+      folderSet.add(this.plugin.settings.noteFolder);
+    }
     const folders = Array.from(folderSet).sort();
 
     new Setting(containerEl)
@@ -1048,7 +1053,7 @@ export class FleurSettingTab extends PluginSettingTab {
         }));
 
     // ── 抬笔归并（连笔修复）──
-    // 小米平板等笔固件会在连续书写中瞬时上报「抬笔 + 悬停 + 落笔」（实测 24-71ms）。
+    // 平板真机等笔固件会在连续书写中瞬时上报「抬笔 + 悬停 + 落笔」（实测 24-71ms）。
     // 1.7.5 为治断触把这类瞬时抬笔接回同一笔，代价是「有意的下一笔」也被一根线接上
     // =连笔。现在接不接由现场证据判，并留这条一键退回旧行为的路。
     new Setting(inkSection)
