@@ -35,6 +35,8 @@ export interface FleurSettings {
   // 标注默认值
   highlightColors: string[]; // 3种高亮颜色
   underlineColor: string; // 下划线颜色
+  /** 高亮不透明度（%，10–100）。只影响页内渲染，不改写已存标注的色值。 */
+  highlightOpacity: number;
 
   /**
    * PDF 页内是否显示批注气泡（默认 true = 现状）。
@@ -200,6 +202,8 @@ export interface FleurSettings {
   notesEnabled?: boolean;
   /** 便签底色（#rrggbb）。缺省 = 经典便签黄；字色由 applyNoteStyle 按亮度自动配。 */
   noteColor?: string;
+  /** 便签不透明度（%，10–100）。与底色合成 rgba 后再交给 CSS 变量。 */
+  noteOpacity?: number;
   /** 便签字号（px）。缺省 = 15（真机反馈 13 偏小）。 */
   noteFontSize?: number;
 
@@ -234,6 +238,7 @@ export const DEFAULT_SETTINGS: FleurSettings = {
   customPrompts: ['', '', ''],
   annotationLimit: 250,
   highlightColors: ['#D4A017', '#2979C4', '#D32F2F'], // 深金、深蓝、深红
+  highlightOpacity: 100, // 默认不透明，与 1.9.4 之前观感一致
   underlineColor: '#6B0000', // 极深红
   showCommentBubbles: true,
   noteFolder: 'FleurPDF',
@@ -257,6 +262,7 @@ export const DEFAULT_SETTINGS: FleurSettings = {
   inkBarCollapsed: false,
   notesEnabled: false,
   noteColor: '#fef3a6',
+  noteOpacity: 100,
   noteFontSize: 15,
   hideRibbonIcon: false,
   dictSource: 'youdao',
@@ -685,6 +691,24 @@ export class FleurSettingTab extends PluginSettingTab {
           }));
     }
 
+    // 高亮透明度：只影响页内渲染（色值仍是三位色板里的十六进制），
+    // 已落盘的标注无需迁移；调滑块就地重刷现有高亮。
+    const hlOpacityDesc = (pct: number) =>
+      `高亮底色的不透明度，当前 ${pct}%。调低后正文更透出来，适合密集批注；只影响显示，不改写已保存的标注。`;
+    const hlOpacitySetting = new Setting(containerEl)
+      .setName('高亮透明度')
+      .setDesc(hlOpacityDesc(this.plugin.settings.highlightOpacity ?? 100))
+      .addSlider(slider => slider
+        .setLimits(10, 100, 5)
+        .setValue(this.plugin.settings.highlightOpacity ?? 100)
+        .setDynamicTooltip()
+        .onChange(async (value: number) => {
+          this.plugin.settings.highlightOpacity = value;
+          await this.plugin.saveSettings();
+          this.plugin.patcher.refreshHighlightOpacity();
+          hlOpacitySetting.descEl.setText(hlOpacityDesc(value));
+        }));
+
     // 下划线颜色
     new Setting(containerEl)
       .setName('默认下划线颜色')
@@ -870,6 +894,23 @@ export class FleurSettingTab extends PluginSettingTab {
           this.plugin.settings.noteColor = value;
           await this.plugin.saveSettings();
           this.plugin.applyNoteStyle();
+        }));
+
+    // 便签透明度：与底色合成 rgba 后写进 --fleur-note-bg，已挂的便签即时生效
+    const noteOpacityDesc = (pct: number) =>
+      `便签整体的不透明度，当前 ${pct}%。调低后能透出下面的 PDF 内容；只影响显示，不改写便签数据。`;
+    const noteOpacitySetting = new Setting(containerEl)
+      .setName('便签透明度')
+      .setDesc(noteOpacityDesc(this.plugin.settings.noteOpacity ?? 100))
+      .addSlider(slider => slider
+        .setLimits(10, 100, 5)
+        .setValue(this.plugin.settings.noteOpacity ?? 100)
+        .setDynamicTooltip()
+        .onChange(async (value: number) => {
+          this.plugin.settings.noteOpacity = value;
+          await this.plugin.saveSettings();
+          this.plugin.applyNoteStyle();
+          noteOpacitySetting.descEl.setText(noteOpacityDesc(value));
         }));
 
     const fontSizeDesc = (px: number) =>

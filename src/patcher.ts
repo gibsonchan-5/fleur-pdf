@@ -12,6 +12,7 @@ import type { Annotation } from './types';
 import { AIChatPanel } from './ai-chat-modal';
 import { markdownToPlain } from './md-utils';
 import { normalizeWhitespace } from './text-utils';
+import { withAlpha } from './color-utils';
 import { getFleurDictBridge, isDictWord, type FleurDictBridge } from './dict-bridge';
 import { StandaloneDictPopup } from './standalone-dict';
 
@@ -750,11 +751,14 @@ export class PDFPatcher {
 
       if (ann.type === 'highlight' || ann.type === 'comment') {
         const hlColor = ann.color || '#FFC107';
+        const hlFill = withAlpha(hlColor, this.plugin.settings.highlightOpacity ?? 100);
         allSegments.forEach((seg) => {
           this.wrapAndStyle(seg, (el) => {
-            el.setCssStyles({ background: hlColor });
+            el.setCssStyles({ background: hlFill });
             el.addClass('fleur-highlight');
             el.dataset['annId'] = ann.id;
+            // 记下原始色，改透明度时就地重算，不必整页重渲染
+            el.dataset['annColor'] = hlColor;
           });
         });
 
@@ -1825,9 +1829,10 @@ export class PDFPatcher {
     if (!annId) return '';
 
     const styleFn = (el: HTMLElement) => {
-      el.setCssStyles({ background: color });
+      el.setCssStyles({ background: withAlpha(color, this.plugin.settings.highlightOpacity ?? 100) });
       el.addClass('fleur-highlight');
       el.dataset['annId'] = annId;
+      el.dataset['annColor'] = color;
     };
     let spans = this.styleAllPages(pages, styleFn);
     if (spans.length === 0) {
@@ -1973,9 +1978,10 @@ export class PDFPatcher {
       try {
         // 4. 高亮文本（segments 失效时按页内文本重新定位，仍失败则深度回退）
         const styleFn = (el: HTMLElement) => {
-          el.setCssStyles({ background: hlColor });
+          el.setCssStyles({ background: withAlpha(hlColor, this.plugin.settings.highlightOpacity ?? 100) });
           el.addClass('fleur-highlight');
           el.dataset['annId'] = annId;
+          el.dataset['annColor'] = hlColor;
         };
         let styledSpans = this.styleAllPages(pages, styleFn);
         if (styledSpans.length === 0) {
@@ -2364,9 +2370,10 @@ export class PDFPatcher {
     try {
       // 面板打开期间 PDF 可能已重渲染：segments 失效时 styleAllPages 会按页内文本重定位
       const styleFn = (el: HTMLElement) => {
-        el.setCssStyles({ background: color });
+        el.setCssStyles({ background: withAlpha(color, this.plugin.settings.highlightOpacity ?? 100) });
         el.addClass('fleur-highlight');
         el.dataset['annId'] = annId;
+        el.dataset['annColor'] = color;
       };
       let styled = this.styleAllPages(anchor.pages, styleFn);
       if (styled.length === 0) {
@@ -2381,6 +2388,17 @@ export class PDFPatcher {
 
     void this.plugin.getSidebar()?.refresh(path);
     return true;
+  }
+
+  /**
+   * 设置里改了高亮透明度：就地重刷页面上已有的高亮。
+   * 只动 background，不重建 span —— 缩放/翻页/气泡锚点都不受影响。
+   */
+  refreshHighlightOpacity(): void {
+    const pct = this.plugin.settings.highlightOpacity ?? 100;
+    document.querySelectorAll<HTMLElement>('.fleur-highlight[data-ann-color]').forEach((el) => {
+      el.setCssStyles({ background: withAlpha(el.dataset['annColor'] || '', pct) });
+    });
   }
 
   // ════════════════════════════════════════════
