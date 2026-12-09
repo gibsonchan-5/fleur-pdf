@@ -5,6 +5,7 @@ import { PDFPatcher } from './patcher';
 import { AnnotationStore } from './store';
 import { PdfSearchService } from './search';
 import { FleurSettings, DEFAULT_SETTINGS, FleurSettingTab } from './settings';
+import { withAlpha } from './color-utils';
 import {
   hydrateSecrets,
   scrubSecretsForPersistence,
@@ -436,11 +437,13 @@ export default class FleurPDFPlugin extends Plugin {
    */
   applyNoteStyle(): void {
     const raw = this.settings.noteColor ?? '#fef3a6';
-    const bg = /^#[0-9a-fA-F]{6}$/.test(raw) ? raw : '#fef3a6';
-    const r = parseInt(bg.slice(1, 3), 16);
-    const g = parseInt(bg.slice(3, 5), 16);
-    const b = parseInt(bg.slice(5, 7), 16);
+    const hex = /^#[0-9a-fA-F]{6}$/.test(raw) ? raw : '#fef3a6';
+    const r = parseInt(hex.slice(1, 3), 16);
+    const g = parseInt(hex.slice(3, 5), 16);
+    const b = parseInt(hex.slice(5, 7), 16);
     const lum = (0.2126 * r + 0.7152 * g + 0.0722 * b) / 255;
+    // 透明度与底色在这里合成：CSS 变量拿到 rgba，已挂的便签无需重建即时生效
+    const bg = withAlpha(hex, this.settings.noteOpacity ?? 100);
     document.body.style.setProperty('--fleur-note-bg', bg);
     document.body.style.setProperty('--fleur-note-fg', lum < 0.55 ? '#f2ecd9' : '#4a3f12');
     const size = this.settings.noteFontSize ?? 15;
