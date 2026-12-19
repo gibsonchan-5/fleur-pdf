@@ -88,13 +88,30 @@ function createAnnotateIcon(container: Node): void {
   createSvgEl(svg, 'line', { x1: '9', y1: '10', x2: '15', y2: '10' });
 }
 
-/** 安全地将 HTML 字符串渲染到元素中（用 DOMParser 替代 innerHTML） */
-function safeSetHTML(el: HTMLElement, html: string): void {
+/**
+ * 把内部生成的转义 Markdown 片段挂到 DOM。
+ * ⚠️ 输入只能来自 renderStreamingMarkdown（已对用户/AI 文本做 HTML 实体转义），
+ * 不要传入任何未经转义的原始 HTML；DOMParser 本身不做消毒。
+ */
+function mountStreamingFragment(el: HTMLElement, html: string): void {
   const doc = new DOMParser().parseFromString(html, 'text/html');
   el.empty();
   while (doc.body.firstChild) {
     el.appendChild(doc.body.firstChild);
   }
+}
+
+/**
+ * 去除 AI 输出中的远程图片与 vault 嵌入，再交给 Obsidian 渲染器。
+ * AI 回答属于外部不可信内容：`![](https://…)` 或 `![[…]]` 在渲染时会自动
+ * 触发外链请求 / 读取本地嵌入，这里降级为纯文本，避免隐式外发与追踪。
+ */
+function stripRemoteMediaMarkdown(md: string): string {
+  return md
+    .replace(/!\[([^\]]*)\]\(\s*(?:https?:)?\/\/[^)]*\)/gi, '$1')
+    .replace(/!\[\[[^\]]*\]\]/g, '')
+    .replace(/<\/?(?:img|iframe|video|audio|source|embed|object|link|meta|style|script)\b[^>]*>/gi, '')
+    .replace(/^[ \t]*\[[^\]]+\]:\s*<?(?:https?:)?\/\/\S+>?.*$/gim, '');
 }
 
 export class AIChatPanel {
@@ -442,7 +459,7 @@ export class AIChatPanel {
     // 流式过程中 onChunk 回调
     const onChunk = (chunk: string) => {
       this.rawMarkdown += chunk;
-      safeSetHTML(responseEl, this.renderStreamingMarkdown(this.rawMarkdown));
+      mountStreamingFragment(responseEl, this.renderStreamingMarkdown(this.rawMarkdown));
       this.scrollToBottom();
     };
     // 流式结束后统一处理
@@ -460,7 +477,7 @@ export class AIChatPanel {
         responseEl.empty();
         const sourceFile = this.plugin.app.workspace.getActiveFile();
         await MarkdownRenderer.renderMarkdown(
-          this.rawMarkdown,
+          stripRemoteMediaMarkdown(this.rawMarkdown),
           responseEl,
           sourceFile?.path ?? '',
           this.plugin
@@ -595,7 +612,7 @@ export class AIChatPanel {
       messages,
       (chunk) => {
         this.rawMarkdown += chunk;
-        safeSetHTML(responseEl, this.renderStreamingMarkdown(this.rawMarkdown));
+        mountStreamingFragment(responseEl, this.renderStreamingMarkdown(this.rawMarkdown));
         this.scrollToBottom();
       },
       () => { void (async () => {
@@ -607,7 +624,7 @@ export class AIChatPanel {
           responseEl.empty();
           const sourceFile = this.plugin.app.workspace.getActiveFile();
           await MarkdownRenderer.renderMarkdown(
-            this.rawMarkdown,
+            stripRemoteMediaMarkdown(this.rawMarkdown),
             responseEl,
             sourceFile?.path ?? '',
             this.plugin

@@ -115,6 +115,9 @@ export class InkUI {
 	private eraserMode: EraseMode;
 	/** 覆盖层自绘引擎 —— 笔迹的唯一处理者（输入 / 渲染 / 擦除 / 套索 / 撤销）。 */
 	private readonly overlay: InkOverlayEngine;
+	/** 覆盖层 onChange / onSnap 的退订句柄（enterInk 每次进入都重挂，先退旧监听防累积重复触发）。 */
+	private offOverlayChange: (() => void) | null = null;
+	private offOverlaySnap: (() => void) | null = null;
 	/** 笔迹的 sidecar 存储 —— 真相源（见 ink-store.ts 的架构说明）。 */
 	private readonly inkStore: InkStore;
 	/** 上次落盘的内容指纹（JSON 字符串），用于判断「是否真有新内容要存」。 */
@@ -398,11 +401,15 @@ export class InkUI {
 		this.overlay.setRulerSide(this.plugin.settings.rulerSide ?? 'below');
 		// 会话内开过直尺 → 恢复（位姿沿用引擎里记的上次状态）
 		if (this.rulerOn) this.overlay.setRulerVisible(true);
-		this.overlay.onChange(() => {
+		// 先退掉上一次进入可能残留的监听：覆盖层的 changeListeners 不随 detach 清空，
+		// 重复挂会在每次提交时多次 captureSnapshot / autoSave。
+		this.offOverlayChange?.();
+		this.offOverlaySnap?.();
+		this.offOverlayChange = this.overlay.onChange(() => {
 			// 每次数据变化（一笔提交 / 擦除 / 移动 / 撤销）都排一次空闲落盘
 			this.scheduleAutoSave();
 		});
-		this.overlay.onSnap((page, rect) => void this.handleSnap(page, rect));
+		this.offOverlaySnap = this.overlay.onSnap((page, rect) => void this.handleSnap(page, rect));
 
 		this.active = true;
 		document.body.addClass('fleur-pdf-ink-active');
@@ -462,7 +469,7 @@ export class InkUI {
 				console.debug(`[FleurPDF Ink] 已迁移 0.5.x 笔迹 ${migrated}/${loaded.legacy.entries.length} 条`);
 			}
 		} catch (err) {
-			console.warn('[FleurPDF Ink] 读取手写数据失败（不影响新书写）:', err);
+			console.warn('[FleurPDF Ink] 读取手写数据失败（不影响新书写）');
 		}
 
 		// ── 增量接管 0.4.x 固有注释（每次进入都补扫，claimedIds 防复活）──
@@ -491,7 +498,7 @@ export class InkUI {
 				claimed = new Set(merged.claimedIds);
 				deleted = merged.deleted;
 			} catch (err) {
-				console.warn('[FleurPDF Ink] 跨设备同步合并失败（不影响本地笔迹）:', err);
+				console.warn('[FleurPDF Ink] 跨设备同步合并失败（不影响本地笔迹）');
 			}
 		}
 
@@ -509,6 +516,10 @@ export class InkUI {
 		this.overlay.flushActiveStroke();
 		await this.autoSave(false);
 
+		this.offOverlayChange?.();
+		this.offOverlayChange = null;
+		this.offOverlaySnap?.();
+		this.offOverlaySnap = null;
 		this.overlay.detach();
 
 		this.active = false;
@@ -542,8 +553,13 @@ export class InkUI {
 	 *   ② 退出手写模式（点 ✓）时立刻落盘；
 	 *   ③ 切换文件 / 工作区布局变化时兜底落盘（flushBeforeLeave）；
 	 *   ④ 视图被销毁后用内存快照抢存（salvageSnapshot）。
+	 *
+	 * @param flushActive 是否先把进行中的手势提交掉。退出 / 显式保存 / 切后台 / 切文件
+	 *   走默认 true；**空闲定时自动保存必须传 false** —— 1.5s 定时器可能在长笔画写到
+	 *   一半时触发，getStrokes() 会把活动笔画截断提交，此后 pointermove 全被丢弃，
+	 *   表现就是「写着写着断触」。
 	 */
-	private async autoSave(silent: boolean): Promise<boolean> {
+	private async autoSave(silent: boolean, flushActive = true): Promise<boolean> {
 		if (this.saving) {
 			if (!silent) new Notice('正在保存手写批注，请稍候');
 			return false;
@@ -563,8 +579,11 @@ export class InkUI {
 			}
 			this.lastFile = file;
 
-			// getStrokes 会先把进行中的手势提交掉 —— 最后一笔不丢
-			const strokes = this.overlay.getStrokes();
+			// flushActive=false 时只取已提交笔迹快照，绝不打断进行中的笔画；
+			// 活动笔画会在提交后的下一次自动保存 / 退出 / 切后台时落盘。
+			const strokes = flushActive
+				? this.overlay.getStrokes()
+				: this.overlay.getStrokesSnapshot();
 
 			// ── 删除墓碑增量（相对上次快照的 id 集合 diff）──
 			const curIds = new Set(strokes.map((s) => s.id));
@@ -632,6 +651,10 @@ export class InkUI {
 	private resetInkStateIfDead(): void {
 		if (!this.active) return;
 		this.cancelAutoSave();
+		this.offOverlayChange?.();
+		this.offOverlayChange = null;
+		this.offOverlaySnap?.();
+		this.offOverlaySnap = null;
 		this.overlay.detach();
 		this.lastSavedJson = '';
 		this.active = false;
@@ -649,7 +672,8 @@ export class InkUI {
 		if (this.autoSaveTimer !== null) window.clearTimeout(this.autoSaveTimer);
 		this.autoSaveTimer = window.setTimeout(() => {
 			this.autoSaveTimer = null;
-			void this.autoSave(true);
+			// 定时自动保存绝不提交进行中的手势（见 autoSave 的 flushActive 说明）
+			void this.autoSave(true, false);
 		}, AUTO_SAVE_IDLE_MS);
 	}
 
@@ -670,7 +694,8 @@ export class InkUI {
 			const file = this.engine.getFile();
 			if (!file) return;
 			this.lastFile = file;
-			const strokes = this.overlay.getStrokes();
+			// 只读快照：绝不提交进行中的手势（此函数可能在任意 emitChange 里被调到）
+			const strokes = this.overlay.getStrokesSnapshot();
 
 			// ── 墓碑增量必须在这里（数据变化的那一刻）diff，不能等 autoSave ──
 			// captureSnapshot 会把 lastStrokes 刷新成本次状态；若 diff 留到防抖的

@@ -78,7 +78,7 @@ export class InkSync {
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : String(e);
 			if (!/ENOENT|no such file|not exist|404/i.test(msg)) {
-				console.warn('[FleurPDF Ink] 手写同步文件解析失败，将按空处理', path, e);
+				console.warn('[FleurPDF Ink] 手写同步文件解析失败，将按空处理');
 			}
 			return null;
 		}
@@ -92,7 +92,7 @@ export class InkSync {
 			// 紧凑 JSON：笔迹点列体积大，缩进美化会让文件膨胀数倍
 			await adapter.write(path, JSON.stringify(data));
 		} catch (e) {
-			console.warn('[FleurPDF Ink] 手写同步文件写入失败', path, e);
+			console.warn('[FleurPDF Ink] 手写同步文件写入失败');
 		}
 	}
 

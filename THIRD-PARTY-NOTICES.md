@@ -19,8 +19,9 @@ All are licensed under the **Apache License, Version 2.0** (reproduced below).
   `src/mobile/ocr.ts`) are downloaded from `https://cdn.jsdelivr.net/npm/…`
   and written into the plugin's own folder, where they are cached; every later
   run loads them from local disk. The download is triggered solely by the user's
-  explicit opt-in, and the versions are fixed in source so no unpinned or
-  floating code is ever pulled.
+  explicit opt-in, the versions are fixed in source so no unpinned or
+  floating code is ever pulled, and each downloaded file is verified against a
+  pinned SHA-256 hash before it is written or executed.
 - Language data files (`.traineddata.gz`) are plain data, not code. They are
   downloaded **once** from the source configured in the plugin settings
   (default: `https://tessdata.projectnaptha.com/4.0.0`) and cached for offline use.

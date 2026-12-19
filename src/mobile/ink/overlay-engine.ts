@@ -79,7 +79,7 @@ import {
 
 /**
  * 断触宽限期：pointercancel 后保留笔画多久，期间笔重新落下就续写。
- * 1200ms：安卓掌压抑制（小米/三星平板实测）从 cancel 到笔事件恢复的黑窗
+ * 1200ms：安卓掌压抑制（平板真机实测）从 cancel 到笔事件恢复的黑窗
  * 经常超过 400ms——旧值下笔迹被强制提交、用户还在写就断成两截（断触主诉）。
  * 宽限期内不提交数据，对用户不可见；配合 REBIND_NEAR_PX 近端判定防误并笔。
  */
@@ -129,6 +129,18 @@ const SCROLL_REVERT_MS = 300;
 
 /** 笔离开感应范围后，拒掌窗口收缩到的时长（ms）。 */
 const PEN_OUT_WINDOW_MS = 250;
+
+/**
+ * 幽灵抬笔宽限期内，多久以内的 pointerout 视为「接触结束」的同帧伴随事件。
+ *
+ * 安卓 Chromium 在每次 pointerup 后会立刻（多数同毫秒，实测 106/106 ≤10ms）派发
+ * 同 pointerId 的 pointerout，随后笔以**新 pointerId** 重新进入悬停。这个 out 是
+ * 「本次接触结束」，不是「笔抬出了感应区」——若照单全收，leftProximity 恒为 true，
+ * 归并判据①（运动中掉签桥接，要求 !leftProximity）永远失效，幽灵抬笔只能退化成
+ * gap（不落墨的缺口）或 commit（拆笔），表现就是断触。只把明显晚于 up 的 out
+ * 当作真的离场证据。
+ */
+const PEN_OUT_AFTER_UP_MS = 30;
 
 /** 笔活动后多久内拒绝一切 touch（防掌压把页面滚走）。 */
 const PEN_TOUCH_REJECTION_MS = 1200;
@@ -478,6 +490,10 @@ export class InkOverlayEngine {
 		document.addEventListener('pointercancel', this.onPointerCancel, { capture: true, passive: false });
 		document.addEventListener('touchmove', this.onTouchMoveGuard, { capture: true, passive: false });
 		document.addEventListener('pointerout', this.onPointerOut, { capture: true });
+		// 丢 up 兜底：捕获丢失（窗口失焦 / 画布被摘除 / 系统夺走指针）时补收尾，
+		// 否则 active 永不释放，后续落笔与手指滚动全被拒。
+		document.addEventListener('lostpointercapture', this.onLostPointerCapture, { capture: true });
+		window.addEventListener('blur', this.onWindowBlur);
 
 		const root: HTMLElement | undefined = viewer?.viewer;
 		if (root) {
@@ -517,6 +533,8 @@ export class InkOverlayEngine {
 		document.removeEventListener('pointercancel', this.onPointerCancel, { capture: true } as any);
 		document.removeEventListener('touchmove', this.onTouchMoveGuard, { capture: true } as any);
 		document.removeEventListener('pointerout', this.onPointerOut, { capture: true } as any);
+		document.removeEventListener('lostpointercapture', this.onLostPointerCapture, { capture: true } as any);
+		window.removeEventListener('blur', this.onWindowBlur);
 		this.pageObserver?.disconnect();
 		this.pageObserver = null;
 		// 直尺：拆 DOM、断拖动；状态（this.ruler）保留 —— 会话内重进手写模式
@@ -621,12 +639,21 @@ export class InkOverlayEngine {
 		}
 	}
 
-	/** 导出全部笔迹（落盘用）。进行中的手势先提交，保证最后一笔不丢。 */
-	getStrokes(): InkStroke[] {
-		this.flushActiveStroke();
+	/**
+	 * 只读快照：已提交的笔迹，**不触碰进行中的手势**。
+	 * 定时自动保存 / 内存快照必须走这里 —— 书写中途调用 getStrokes() 会把活动笔画
+	 * 强制提交并清空 active，此后直到抬笔的 pointermove 全被丢弃，长笔画被截成两段。
+	 */
+	getStrokesSnapshot(): InkStroke[] {
 		const out: InkStroke[] = [];
 		for (const list of this.pages.values()) out.push(...list);
 		return out;
+	}
+
+	/** 导出全部笔迹（退出 / 显式保存 / 切后台用）。进行中的手势先提交，保证最后一笔不丢。 */
+	getStrokes(): InkStroke[] {
+		this.flushActiveStroke();
+		return this.getStrokesSnapshot();
 	}
 
 	setTool(tool: InkTool): void {
@@ -1221,6 +1248,9 @@ export class InkOverlayEngine {
 		}
 		sf.cctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 		sf.dctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+		// 书写进行中页面尺寸变化（旋转 / 分屏 / 缩放 / 布局变化）会走到这里：
+		// 重设 canvas 宽高清空位图后，paintPage 会把进行中的活动笔画/预览一并重画
+		//（见 paintPage 末尾），钢笔前缀不会丢。
 		this.paintPage(sf);
 		// 缩放变了 → 厘米刻度的 px 间距跟着变（缓存键含 scale，未变则 no-op）
 		this.renderRulerScale();
@@ -1276,12 +1306,15 @@ export class InkOverlayEngine {
 	/* ============================ 输入 ============================ */
 
 	/**
-	 * 事件落在哪一页的覆盖层上（只认我们的 canvas，掌压蹭到文本层不认）。
+	 * 事件落在哪一页的覆盖层上。
 	 *
-	 * 便签例外放行：手写模式下便签不再整片 pointer-events:none（那会让桌面端
-	 * 鼠标对便签完全失能 —— 输入/拖拽/折叠全不可用），改由这里按指针类型分流：
-	 * pen / touch 落到便签上 → 认作其所在页，照常书写 / 滚动（与旧穿透行为一致）；
-	 * mouse 明确不放行 → 便签归鼠标操作。真机上没有鼠标落页的场景，行为不变。
+	 * 笔 / 手指落在页内任意层（我们自己的 canvas、pdf.js 的 canvasWrapper / textLayer /
+	 * annotationLayer、便签层）都认作其所在页：手写模式下这些层不能把落笔吞掉，也不能
+	 * 让浏览器按默认 touch-action 接管滚动。页外（页间空隙 / 留白）不落墨。
+	 *
+	 * 便签例外：手写模式下便签不再整片 pointer-events:none（那会让桌面端鼠标对便签
+	 * 完全失能），改由这里按指针类型分流 —— pen / touch 放行书写 / 滚动，mouse 明确
+	 * 不放行（只认 canvas，便签归鼠标操作）。
 	 */
 	private surfaceOfEvent(e: Event): Surface | null {
 		const t = e.target as Element | null;
@@ -1301,13 +1334,33 @@ export class InkOverlayEngine {
 		const onCanvas =
 			t instanceof HTMLCanvasElement && t.hasClass('fleur-ink-canvas') && !t.hasClass('is-draft');
 		if (!onCanvas) {
+			// 鼠标只认 committed canvas（桌面端便签 / 链接等仍归鼠标交互）。
 			if ((e as PointerEvent).pointerType === 'mouse') return null;
-			if (!t.closest?.('.fleur-pdf-note-layer')) return null;
+			// pen / touch：页内任意子层都放行（以前只认 canvas 与便签层，落笔在
+			// pdf.js 其他层或被重建的页面子层上会被静默丢弃，或交给浏览器滚动）。
+			if (!t.closest?.('.page[data-page-number]') && !t.closest?.('.fleur-pdf-note-layer')) return null;
 		}
 		const pageEl = t.closest?.('.page[data-page-number]') as HTMLElement | null;
 		if (!pageEl) return null;
 		const n = Number(pageEl.dataset.pageNumber);
 		return this.surfaces.get(n) ?? null;
+	}
+
+	/** 离给定 client 坐标最近的已挂覆盖层（指滑起于页外空白 / 页间空隙时用它接管滚动）。 */
+	private nearestSurface(clientX: number, clientY: number): Surface | null {
+		let best: Surface | null = null;
+		let bestD = Infinity;
+		for (const sf of this.surfaces.values()) {
+			const r = sf.el.getBoundingClientRect();
+			const dx = clientX < r.left ? r.left - clientX : clientX > r.right ? clientX - r.right : 0;
+			const dy = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0;
+			const d = dx * dx + dy * dy;
+			if (d < bestD) {
+				bestD = d;
+				best = sf;
+			}
+		}
+		return best;
 	}
 
 	private onPointerDown = (e: PointerEvent): void => {
@@ -1322,7 +1375,9 @@ export class InkOverlayEngine {
 			//（部分设备上报 0 表示未知尺寸，此时不猜，放行走正常路径）。
 			const contact = Math.max(e.width ?? 0, e.height ?? 0);
 			if (contact > 0 && contact > PALM_CONTACT_MAX_PX) return;
-			const sf = this.surfaceOfEvent(e);
+			// 页外空白 / 页间空隙里起手指滑：不落墨，但滚动要照常接管 ——
+			// ink 模式下容器 touch-action 已是 none，原生滚不起来，须由引擎驱动。
+			const sf = this.surfaceOfEvent(e) ?? this.nearestSurface(e.clientX, e.clientY);
 			if (!sf) return;
 			this.beginScrollGesture(e, sf);
 			return;
@@ -1331,6 +1386,14 @@ export class InkOverlayEngine {
 		// 笔 / 鼠标。若手指滚动正在进行（掌缘先落、笔后到），滚动立即让位 —— 书写优先。
 		if (this.active?.tool.mode === 'scroll') this.finishGesture(false);
 		this.cancelMomentum();
+
+		// 丢 up 兜底：还挂着未收尾的手势（不在抬笔/取消宽限期内）却又来了一发笔落下。
+		// 单指针不可能同时两次 down —— 只能是上一笔的 pointerup / pointercancel 被
+		// 系统吞了（或画布被摘除丢了捕获）。不先结旧账的话，下面的兜底「一律无视」
+		// 会让 active 永远不释放，之后所有落笔都写不上。
+		if (this.active && this.cancelTimer === null && (e.pointerType === 'pen' || e.button === 0)) {
+			this.finishGesture(true);
+		}
 
 		// 已有手势进行中 = 抬笔宽限期内重新落下。**两条通道语义不同，分开处理**：
 		//   · pointercancel 通道（掌压黑窗）：维持 1.7.6 的近端连线续写不动。
@@ -1448,7 +1511,7 @@ export class InkOverlayEngine {
 			return;
 		}
 		// 笔悬停（未接触，悬空 ~1cm 即发 pointermove）也要刷新笔活动窗口 ——
-		// 这是成熟软件（Samsung Notes / OneNote）pen-first 拒掌的通用做法：
+		// 这是成熟手写笔记应用的 pen-first 拒掌通用做法：
 		// 大鱼际先落、笔后到的空档里，掌压 touch 一律无视。悬停一出现，
 		// 进行中的指滚手势立即让位（书写意图已明确）。
 		if (e.pointerType === 'pen') {
@@ -1456,17 +1519,43 @@ export class InkOverlayEngine {
 			if (this.active?.tool.mode === 'scroll') this.finishGesture(false);
 		}
 		const g = this.active;
-		if (!g || e.pointerId !== g.pointerId) return;
-		// 归并窗口（cancel / 幽灵 up 宽限）内，旧指针的悬停 move **不上墨、只采样**。
+		if (!g) return;
+		// 归并窗口（cancel / 幽灵 up 宽限）内，悬停 move **不上墨、只采样**。
 		// 1.7.6 在这里直接 return 把轨迹整段丢掉，然后在 onPointerDown 用一根
 		// lineTo 把最后一个墨点连到新落点 —— 那根全宽圆头的直线就是「连笔」。
 		// 现在留下轨迹：判定拿它算直度证据，判 bridge 时按真实轨迹落墨（笔在飞
 		// 的时候本来就该留下这条线），判 gap 时不落墨。
+		// ⚠️ 安卓 Chromium 的触控笔每次 hover 会话都会换一个新 pointerId
+		// （pointerup 后的 pointerover/pointermove 不再是按压时的 id）。悬停采样
+		// 不能卡 pointerId：否则 graceHover 恒空，「直行穿隙」④ 永不成立、
+		// 判据①桥接时也只能拉一根直线弦。只要窗口来自幽灵抬笔、指针是 pen，
+		// 任何 id 的悬停 move 都记进轨迹。
 		// 仍然不做 preventDefault / 不改写窗口，误触与滚动的语义保持原样。
 		if (this.cancelTimer !== null) {
-			this.sampleGraceHover(g, e);
-			return;
+			const samePointer = e.pointerId === g.pointerId;
+			const penHoverInGrace = this.graceFromUp && g.stroke && e.pointerType === 'pen';
+			// 取消通道的「带压 move 续写」：pointercancel 之后系统若又继续上报
+			// 同指针、仍处于接触的 move（buttons / pressure 非零），说明手势并没有
+			// 真正结束 —— 直接清掉取消宽限，回到下面的正常落墨路径续写同一笔，
+			// 否则从 cancel 到宽限超时这段移动会被整段当成悬停样本丢掉。
+			const resumeAfterCancel =
+				!this.graceFromUp &&
+				!!g.stroke &&
+				samePointer &&
+				e.pointerType === 'pen' &&
+				(e.buttons !== 0 || e.pressure > 0);
+			if (resumeAfterCancel) {
+				window.clearTimeout(this.cancelTimer);
+				this.cancelTimer = null;
+				g.upAt = undefined;
+				g.graceHover = [];
+				g.leftProximity = false;
+			} else {
+				if (samePointer || penHoverInGrace) this.sampleGraceHover(g, e);
+				return;
+			}
 		}
+		if (e.pointerId !== g.pointerId) return;
 		e.preventDefault();
 		e.stopPropagation();
 		this.penActivityUntil = performance.now() + PEN_TOUCH_REJECTION_MS;
@@ -1578,8 +1667,13 @@ export class InkOverlayEngine {
 		e.stopPropagation();
 		// 幽灵抬笔容错（见文件头 DEFAULT_GRACE_TUNING 注释）：up 后不立即提交，进短归并
 		// 窗口——期间重新落下由 onPointerDown 按证据判 bridge / gap / commit；
-		// 超时才真正提交。擦除/套索/截图/滚动无此问题，照旧即时结束。
-		if (g.stroke) {
+		// 超时才真正提交。擦除/套索/截图/滚动/形状无此问题，照旧即时结束
+		//（形状不是自由笔迹：它只在 draft 上预览、抬手即定稿，进宽限只会让下一次
+		//  形状落笔落在 active 里被无视）。
+		if (g.stroke && g.tool.mode === 'pen') {
+			// 取消宽限期内补发的 pointerup（部分系统 cancel 后还会补一发 up）不能
+			// 把 1200ms 取消宽限缩成 220ms 归并窗：吞掉它，仍按取消通道等待续写/超时。
+			if (this.cancelTimer !== null && !this.graceFromUp) return;
 			this.graceFromUp = true;
 			g.upAt = performance.now();
 			g.graceHover = [];
@@ -1608,7 +1702,7 @@ export class InkOverlayEngine {
 		// ⚠️ 断触容错：不立刻丢笔。S Pen 抬笔瞬间 / 掌压边缘都会发 cancel。
 		// 保留笔画进宽限期：期间笔重新落下（onPointerDown）或带压 move 出现
 		// 就续写；宽限到点才提交。体验上等于「笔没断」。
-		if (g.stroke) {
+		if (g.stroke && g.tool.mode === 'pen') {
 			this.graceFromUp = false;
 			// 宽限状态归零复用（本通道仍走 1.7.6 的近端连线判定，不看这些证据）
 			g.upAt = performance.now();
@@ -1713,15 +1807,49 @@ export class InkOverlayEngine {
 	private onPointerOut = (e: PointerEvent): void => {
 		if (e.pointerType !== 'pen') return;
 		// 归并窗口内的 pointerout 是「笔确实抬出了感应区」的证据（有意提笔的典型特征）。
-		// ⚠️ 只记录，不改 penActivityUntil —— 下面那句 early return 及拒掌窗口的
-		// 收缩规则一字未动，误触修复的语义保持原样。
+		// ⚠️ 但安卓 Chromium 在 pointerup 后会同帧补发一个同 id 的 pointerout（随后
+		// 以新 pointerId 进入悬停）—— 那是「接触结束」不是「抬出感应区」，不能算
+		// 离场证据（否则 leftProximity 恒真，归并判据①永远失效）。只看明显晚于
+		// up 的 out；只记录，不改 penActivityUntil —— 下面 early return 及拒掌窗口
+		// 的收缩规则保持原样。
 		if (this.active && this.cancelTimer !== null && this.graceFromUp) {
-			this.active.leftProximity = true;
+			const g = this.active;
+			if (g.upAt === undefined || performance.now() - g.upAt > PEN_OUT_AFTER_UP_MS) {
+				g.leftProximity = true;
+			}
 		}
 		// 笔势进行中不收缩（断触宽限期依赖窗口语义，别搅局）
 		if (this.active && this.active.tool.mode !== 'scroll') return;
 		const until = performance.now() + PEN_OUT_WINDOW_MS;
 		if (until < this.penActivityUntil) this.penActivityUntil = until;
+	};
+
+	/**
+	 * 指针捕获丢失（鼠标被系统夺走 / 画布被摘除）/ pointerup 缺失时补一刀。
+	 * 正常抬笔后的 lostpointercapture 到达时 cancelTimer 已经挂上（见 onPointerUp），
+	 * 或手势已收尾（active 为空）；只有「active 还在、宽限尚未开始」才是异常断流。
+	 */
+	private onLostPointerCapture = (e: PointerEvent): void => {
+		const g = this.active;
+		if (!g || this.cancelTimer !== null) return;
+		if (e.pointerId !== g.pointerId) return;
+		this.finishGesture(true);
+	};
+
+	/** 窗口失焦（切应用 / 系统弹窗）：收不到 pointerup，收尾当前手势，避免 active 常驻卡死。 */
+	private onWindowBlur = (): void => {
+		const g = this.active;
+		if (!g) return;
+		if (g.tool.mode === 'scroll') {
+			this.finishGesture(false);
+			return;
+		}
+		// 先清宽限定时器再收尾：否则残留定时器会在下一次手势期间误触发 finishGesture。
+		if (this.cancelTimer !== null) {
+			window.clearTimeout(this.cancelTimer);
+			this.cancelTimer = null;
+		}
+		this.finishGesture(true);
 	};
 
 	/** 取消进行中的惯性滚动（新手势开始 / 卸载前调用）。 */
@@ -2576,11 +2704,27 @@ export class InkOverlayEngine {
 		const vp = this.viewportFor(sf.page);
 		if (!vp) return; // 页未渲染：画不了，reconcile 会在渲染后补
 		const list = this.pages.get(sf.page);
-		if (!list) return;
-		for (const s of list) this.paintStroke(ctx, sf, s, vp);
+		if (list) for (const s of list) this.paintStroke(ctx, sf, s, vp);
 		// 选区框画在 draft 层，而 paintPage 每次都清 draft —— 套索拖动中每次
 		// requestPaint 重绘都会把框抹掉。这里补画一次，拖动全程框不消失。
 		if (this.selection?.page === sf.page) this.drawSelection(sf);
+		// ⚠️ 任何整页重绘（requestPaint / resizeSurface / 同步合并）都会清空
+		// committed 与 draft，而 pages 里只有已提交笔画。进行中的活动笔画/预览
+		// 必须补画回来，否则钢笔前缀被抹掉且提交时不再整笔重画（钢笔只增量画进
+		// committed），视觉上这一笔从此缺前半段；marker 预览则画在 draft 上。
+		const g = this.active;
+		if (g && g.surface === sf && g.stroke && !g.moveMode) {
+			if (g.tool.mode === 'pen') {
+				if (g.stroke.kind === 'marker') this.previewMarker(sf, g.stroke);
+				else this.paintStroke(ctx, sf, g.stroke, vp);
+			} else if (g.tool.mode === 'shape' && g.lastRaw) {
+				this.drawShapePreview(sf, g.stroke, g.lastRaw);
+			} else if (g.tool.mode === 'lasso' && g.lassoStart && g.lastRaw) {
+				this.drawLassoRect(sf, g.lassoStart, g.lastRaw);
+			} else if (g.tool.mode === 'snap' && g.snapStart && g.lastRaw) {
+				this.drawSnapRect(sf, g.snapStart, g.lastRaw);
+			}
+		}
 	}
 
 	private paintStroke(

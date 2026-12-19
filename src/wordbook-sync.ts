@@ -99,7 +99,7 @@ export class WordbookSync {
 		} catch (e) {
 			const msg = e instanceof Error ? e.message : String(e);
 			if (!/ENOENT|no such file|not exist|404/i.test(msg)) {
-				console.warn('[FleurPDF] 生词本同步文件解析失败，将按空处理', this.filePath(), e);
+				console.warn('[FleurPDF] 生词本同步文件解析失败，将按空处理');
 			}
 			return null;
 		}
@@ -115,7 +115,7 @@ export class WordbookSync {
 			await adapter.write(path, raw);
 			this.lastWrittenRaw = raw;
 		} catch (e) {
-			console.warn('[FleurPDF] 生词本同步文件写入失败', path, e);
+			console.warn('[FleurPDF] 生词本同步文件写入失败');
 		}
 	}
 

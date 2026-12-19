@@ -7,6 +7,7 @@ import { PdfSearchService } from './search';
 import { FleurSettings, DEFAULT_SETTINGS, FleurSettingTab } from './settings';
 import { withAlpha } from './color-utils';
 import {
+  SECRET_FIELDS,
   hydrateSecrets,
   scrubSecretsForPersistence,
   secretStorageAvailable,
@@ -34,6 +35,8 @@ export default class FleurPDFPlugin extends Plugin {
   settings: FleurSettings = DEFAULT_SETTINGS;
   /** 本机 Obsidian 是否支持官方 SecretStorage（系统钥匙串）。 */
   secretStorageAvailable = false;
+  /** 钥匙串写入失败提示：每会话只弹一次，避免 saveSettings 频繁触发刷屏。 */
+  private secretPersistWarned = false;
 
   /** 独立生词本跨设备同步（wordbookSync 开关，默认关；详见 wordbook-sync.ts） */
   wordbookSync = new WordbookSync(this.app, this);
@@ -170,6 +173,8 @@ export default class FleurPDFPlugin extends Plugin {
     this.store = new AnnotationStore(this.app, this.manifest.id);
     // 落盘后推写同步副本（开关关闭时 pushSyncFile 内部直接跳过，零行为差异）
     this.store.syncHook = (data) => { void this.annSync.pushSyncFile(data.fileId, data); };
+    // 旧版有损键文件名含 PDF 书名/路径片段：加载阶段一次性迁成哈希键（幂等，失败静默）
+    await this.store.migrateLegacyFiles().catch(() => 0);
     this.patcher = new PDFPatcher(this);
     this.patcher.install();
     this.search = new PdfSearchService(this.app);
@@ -184,6 +189,7 @@ export default class FleurPDFPlugin extends Plugin {
     // 便签：借用 inkEngine 的视图解析（三层包装耦合收口在那一处），必须在其后构造。
     this.noteLayer = new NoteLayer(this);
     this.noteUI = new NoteUI(this, this.noteLayer);
+    await this.noteLayer.migrateLegacySidecars().catch(() => 0);
 
     this.registerView(VIEW_TYPE_SIDEBAR, (leaf) => {
       return new SidebarView(leaf, this);
@@ -304,8 +310,8 @@ export default class FleurPDFPlugin extends Plugin {
           await this.annSync.pullMerge(pdfPath, this.store, local);
           this.patcher.resyncPdf(pdfPath);
           void this.getSidebar()?.refresh(pdfPath);
-          console.debug('[FleurPDF ann-sync] 同步副本变更，已合并并重绘:', pdfPath);
-        })().catch((e) => console.warn('[FleurPDF ann-sync] 副本事件合并失败（不影响本地批注）', e));
+          console.debug('[FleurPDF ann-sync] 同步副本变更，已合并并重绘');
+        })().catch(() => console.warn('[FleurPDF ann-sync] 副本事件合并失败（不影响本地批注）'));
       }, 800);
     };
     this.registerEvent(this.app.vault.on('modify', annSyncWatch));
@@ -493,34 +499,55 @@ export default class FleurPDFPlugin extends Plugin {
     // API Key 存入系统钥匙串；磁盘上若还留有明文，在这里迁走并清掉。
     // 用户切到 data.json 模式时则反其道行之：文件即真相，不写钥匙串。
     this.secretStorageAvailable = secretStorageAvailable(this.app);
+    const savedObj = (saved ?? null) as Record<string, unknown> | null;
+    const savedHasPlainSecret = SECRET_FIELDS.some(
+      (field) => typeof savedObj?.[field] === 'string' && String(savedObj[field]).length > 0,
+    );
     const secrets = await hydrateSecrets(
       this.app,
       this.settings as unknown as Record<string, unknown>,
-      saved as Record<string, unknown> | null,
+      savedObj,
       this.secretBackend,
     );
-    if (secrets.migrated.length > 0) {
-      await this.saveData(
-        await scrubSecretsForPersistence(
-          this.app,
-          this.settings as unknown as Record<string, unknown>,
-          this.secretBackend,
-        ),
+    // 系统钥匙串后端下，data.json 里不应残留任何明文：迁移成功，或钥匙串已持有
+    // 但旧文件仍留有明文副本时，都立刻重写抹掉（后者此前会静默残留到下次保存）。
+    if (secrets.migrated.length > 0 || (secrets.backend === 'system' && savedHasPlainSecret)) {
+      const scrubbed = await scrubSecretsForPersistence(
+        this.app,
+        this.settings as unknown as Record<string, unknown>,
+        this.secretBackend,
       );
-      new Notice('FleurPDF：API Key 已移入系统钥匙串，data.json 中不再保存明文');
+      await this.saveData(scrubbed.persisted);
+      if (secrets.migrated.length > 0) {
+        new Notice('FleurPDF：API Key 已移入系统钥匙串，data.json 中不再保存明文');
+      }
+      if (scrubbed.failed.length > 0) {
+        new Notice('FleurPDF：系统钥匙串写入失败，API Key 仍以明文保存在 data.json；请检查系统钥匙串权限后重新保存设置', 8000);
+      }
+    } else if (secrets.failed.length > 0) {
+      new Notice('FleurPDF：系统钥匙串写入失败，API Key 仍以明文保存在 data.json；请检查系统钥匙串权限后重新保存设置', 8000);
+    }
+    if (secrets.backend === 'vault') {
+      // 旧版 Obsidian 不支持 SecretStorage：仅当确实存有 Key 时明确告知当前为明文落盘
+      if (!this.secretStorageAvailable && (this.settings.apiKey || this.settings.visionApiKey)) {
+        new Notice('FleurPDF：当前 Obsidian 不支持系统钥匙串，API Key 将以明文保存在 data.json', 8000);
+      }
     }
   }
 
   async saveSettings() {
     // 密钥只写系统钥匙串；写盘时从副本里抹掉（钥匙串不可用时保留明文，避免丢密钥）。
     // data.json 模式下原样落盘——明文正是用户的选择。
-    await this.saveData(
-      await scrubSecretsForPersistence(
-        this.app,
-        this.settings as unknown as Record<string, unknown>,
-        this.secretBackend,
-      ),
+    const scrubbed = await scrubSecretsForPersistence(
+      this.app,
+      this.settings as unknown as Record<string, unknown>,
+      this.secretBackend,
     );
+    await this.saveData(scrubbed.persisted);
+    if (scrubbed.failed.length > 0 && !this.secretPersistWarned) {
+      this.secretPersistWarned = true;
+      new Notice('FleurPDF：系统钥匙串写入失败，API Key 当前以明文保存在 data.json；请检查系统钥匙串后重新保存设置', 8000);
+    }
   }
 
   /**

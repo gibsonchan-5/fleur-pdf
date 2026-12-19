@@ -379,7 +379,7 @@ export class FleurSettingTab extends PluginSettingTab {
 
     new Setting(containerEl)
       .setName('Base URL')
-      .setDesc('API 基础 URL')
+      .setDesc('API 基础 URL（请使用 https://；http:// 仅限本机或完全可信的内网，否则 Key 与选中文本会明文传输）')
       .addText(text => text
         .setPlaceholder('https://api.deepseek.com/v1')
         .setValue(this.plugin.settings.baseUrl)

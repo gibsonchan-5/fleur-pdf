@@ -29,7 +29,7 @@ jobs:
         run: node -e 'const m=require("./manifest.json");const t=process.env.GITHUB_REF_NAME;if(m.version!==t){console.error("拒绝发版：tag 是 "+t+"，manifest.json 里的 version 是 "+m.version);process.exit(1);}console.log("版本一致："+t);'
 
       - name: 安装依赖
-        run: npm ci --no-audit --no-fund || npm install --no-audit --no-fund
+        run: npm ci --no-fund
 
       - name: 构建
         run: npm run build

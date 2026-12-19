@@ -1,6 +1,7 @@
 // 数据存储层
 import { App, normalizePath } from 'obsidian';
 import type { Annotation, PDFAnnotationData, AIResult } from './types';
+import { sanitizeAnnotation, sanitizeAnnotationData, sanitizeAIResult } from './sanitize';
 
 /**
  * 路径 → sidecar 键（64 位：djb2 + FNV-1a 各 32 位，base36 拼接）。
@@ -66,21 +67,19 @@ export class AnnotationStore {
   private async readOwned(filePath: string, pdfPath: string): Promise<PDFAnnotationData | null> {
     try {
       if (!(await this.app.vault.adapter.exists(filePath))) return null;
-      const parsed = JSON.parse(await this.app.vault.adapter.read(filePath)) as PDFAnnotationData;
-      if (!parsed || typeof parsed !== 'object' || !Array.isArray(parsed.annotations)) {
-        console.warn('[FleurPDF] 批注 sidecar 结构不可用，按空处理', filePath);
+      const parsed = JSON.parse(await this.app.vault.adapter.read(filePath)) as unknown;
+      if (!parsed || typeof parsed !== 'object' || !Array.isArray((parsed as PDFAnnotationData).annotations)) {
+        console.warn('[FleurPDF] 批注 sidecar 结构不可用，按空处理');
         return null;
       }
-      if (parsed.fileId !== pdfPath) {
-        console.warn(
-          '[FleurPDF] 批注 sidecar 归属不符，已忽略（旧版路径哈希撞名 / 手工拷贝）',
-          filePath, '记录归属:', parsed.fileId, '当前文件:', pdfPath,
-        );
+      if ((parsed as PDFAnnotationData).fileId !== pdfPath) {
+        console.warn('[FleurPDF] 批注 sidecar 归属不符，已忽略（旧版路径哈希撞名 / 手工拷贝）');
         return null;
       }
-      return { ...parsed, fileId: pdfPath };
-    } catch (e) {
-      console.warn('[FleurPDF] 批注 sidecar 读取失败，按空处理', filePath, e);
+      // 输入净化：字段白名单 + 类型/颜色校验（同步副本可被外部修改，不能直接信任）
+      return sanitizeAnnotationData(parsed, pdfPath);
+    } catch {
+      console.warn('[FleurPDF] 批注 sidecar 读取失败，按空处理');
       return null;
     }
   }
@@ -104,10 +103,10 @@ export class AnnotationStore {
     try {
       await this.app.vault.adapter.write(this.getFilePath(pdfPath), JSON.stringify(legacy, null, 2));
       await this.app.vault.adapter.remove(legacyPath);
-      console.debug('[FleurPDF] 批注 sidecar 已迁移到新键', pdfPath);
-    } catch (e) {
+      console.debug('[FleurPDF] 批注 sidecar 已迁移到新键');
+    } catch {
       // 迁移失败不影响本次使用；旧键仍在，下次 load 会再试
-      console.warn('[FleurPDF] 批注 sidecar 迁移失败（旧键保留，下次重试）', pdfPath, e);
+      console.warn('[FleurPDF] 批注 sidecar 迁移失败（旧键保留，下次重试）');
     }
     return legacy;
   }
@@ -143,11 +142,13 @@ export class AnnotationStore {
   }
 
   async addAnnotation(pdfPath: string, annotation: Annotation): Promise<void> {
+    const clean = sanitizeAnnotation(annotation);
+    if (!clean) return;
     const data = await this.load(pdfPath);
     // 防止重复：检查是否已存在相同 id 的批注
-    const exists = data.annotations.some(a => a.id === annotation.id);
+    const exists = data.annotations.some(a => a.id === clean.id);
     if (!exists) {
-      data.annotations.push(annotation);
+      data.annotations.push(clean);
       await this.save(data);
     }
   }
@@ -162,11 +163,13 @@ export class AnnotationStore {
 
   // AI 缓存相关方法
   async addAIResult(pdfPath: string, result: AIResult): Promise<void> {
+    const clean = sanitizeAIResult(result);
+    if (!clean) return;
     const data = await this.load(pdfPath);
     if (!data.aiResults) {
       data.aiResults = [];
     }
-    data.aiResults.push(result);
+    data.aiResults.push(clean);
     await this.save(data);
   }
 
@@ -184,5 +187,54 @@ export class AnnotationStore {
       data.tombstones[resultId] = Date.now();
       await this.save(data);
     }
+  }
+
+  /**
+   * 启动时一次性迁移旧版 sidecar 文件名。
+   * 旧版键（非字母数字→_）把 PDF 书名/路径片段留在文件名里；未重新打开过的 PDF
+   * 会一直保留旧文件名。遍历插件 data/ 下的 JSON：跳过已迁移文件与便签文件，
+   * 校验内部 fileId 后按新哈希键重命名；目标已存在或无法识别一律跳过，不删有效数据。
+   */
+  async migrateLegacyFiles(): Promise<number> {
+    const adapter = this.app.vault.adapter as unknown as {
+      exists(p: string): Promise<boolean>;
+      list?(p: string): Promise<{ files?: string[] }>;
+      read(p: string): Promise<string>;
+      write(p: string, s: string): Promise<void>;
+      remove(p: string): Promise<void>;
+    };
+    if (typeof adapter.list !== 'function') return 0;
+    let listed: { files?: string[] };
+    try {
+      if (!(await adapter.exists(this.baseDir))) return 0;
+      listed = await adapter.list(this.baseDir);
+    } catch {
+      return 0;
+    }
+    let migrated = 0;
+    for (const full of listed.files ?? []) {
+      const base = full.split('/').pop() ?? '';
+      if (!base.endsWith('.json')) continue;
+      if (base.startsWith('notes-')) continue; // 便签 sidecar 归 NoteStore
+      if (base.startsWith('ann-')) continue; // 已是新哈希键
+      try {
+        const raw = await adapter.read(full);
+        const parsed = JSON.parse(raw) as { fileId?: unknown };
+        const fileId = typeof parsed?.fileId === 'string' ? parsed.fileId : '';
+        if (!fileId) continue;
+        const clean = sanitizeAnnotationData(parsed, fileId);
+        if (!clean) continue;
+        const target = this.getFilePath(fileId);
+        const targetBase = target.split('/').pop() ?? '';
+        if (targetBase === base) continue;
+        if (await adapter.exists(target)) continue;
+        await adapter.write(target, JSON.stringify(clean, null, 2));
+        await adapter.remove(full);
+        migrated++;
+      } catch {
+        /* 单文件失败不影响其余（旧文件保留，下次启动重试） */
+      }
+    }
+    return migrated;
   }
 }

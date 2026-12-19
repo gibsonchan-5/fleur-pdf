@@ -83,7 +83,7 @@ Then copy `main.js`, `manifest.json`, and `styles.css` to your vault's plugin fo
 4. Configure the Base URL if using a custom endpoint
 5. Click "Test Connection" to verify
 
-**Security Note**: Your API Key is stored locally only — by default in Obsidian's system keychain (`SecretStorage`), not in `data.json`, so it never syncs with your vault (you can opt into plain `data.json` storage in settings). Keys are sent solely to the AI endpoint you configure. Apart from your configured AI endpoint and the built-in dictionary sources (Youdao Dictionary / dictionaryapi.dev, which receive only the word being looked up), the plugin sends nothing to any server and has no telemetry.
+**Security Note**: Your API Key is stored locally only — by default in Obsidian's system keychain (`SecretStorage`), not in `data.json`, so it never syncs with your vault (you can opt into plain `data.json` storage in settings). If Obsidian has no `SecretStorage` or the keychain write fails, the key falls back to plain text in `data.json` and the plugin shows a warning; keep the default keychain on supported builds. Keys are sent solely to the AI endpoint you configure. Apart from your configured AI endpoint and the built-in dictionary sources (Youdao Dictionary / dictionaryapi.dev, which receive only the word being looked up), the plugin sends nothing to any server and has no telemetry.
 
 ### Annotation Settings
 
@@ -157,7 +157,7 @@ vault.
 
 | Destination | When it happens | What is sent | Default |
 | --- | --- | --- | --- |
-| The AI endpoint you configure (DeepSeek / OpenAI / Zhipu / Moonshot / custom Base URL) | You click **AI annotation**, **Ask AI** or **Translate** | The **selected text** plus the built-in prompt — never the whole document, never the file path | Base URL points at DeepSeek but the API key is empty, so nothing is sent until you add a key |
+| The AI endpoint you configure (DeepSeek / OpenAI / Zhipu / Moonshot / custom Base URL) | You click **AI annotation**, **Ask AI** or **Translate**, or send a follow-up | First turn: the **selected text** plus the built-in prompt. Follow-ups resend the full conversation history (including previous AI replies and your questions); in image mode the cropped screenshot is attached. Never the whole document, never the file path | Base URL points at DeepSeek but the API key is empty, so nothing is sent until you add a key |
 | Your own vision endpoint (Settings → Screenshot & OCR) | You **explicitly** run *Vision model extraction* on a screenshot | The cropped page image plus one extraction instruction | Empty by default → the channel is unavailable |
 | `dict.youdao.com` (default dictionary source) | You look up a word from the selection toolbar | **Only the word / phrase** (the audio URL carries the same word) | On — *Dictionary source* = Youdao |
 | `api.dictionaryapi.dev` | Same, after switching the source to Free Dictionary | Only the word | Off (Youdao is the default) |
@@ -168,14 +168,22 @@ Notes:
 
 - **Local OCR runs entirely on your machine.** Screenshots and recognised text are never uploaded by
   the OCR path; the dedicated declaration is in [Screenshot & OCR](#screenshot--ocr-network-behaviour-declaration).
+  Downloaded OCR engine files are checked against pinned SHA-256 hashes before they are written and loaded.
 - **AI requests can be retried on another transport** — the plugin falls back across four transports
   before giving up, so the same selection may be transmitted more than once, but only to the endpoint
   you configured.
-- **Plain-HTTP endpoints are tolerated**: a host typed without a scheme is completed to `http://`.
-  Use an `https://` endpoint unless you control the network.
+- **Hosts typed without a scheme are completed to `https://`**. Explicit `http://` endpoints are
+  still accepted for compatibility, but the API key and selected text travel in plaintext and trigger
+  a warning — use an `https://` endpoint unless you control the network.
 - **Annotations, sticky notes, ink, the wordbook and cross-device sync never leave your vault** —
   those features only read and write JSON copies inside it.
-- The plugin reads your system proxy configuration in order to honour it, and reports it nowhere.
+- The plugin reads your system proxy configuration in order to honour it (desktop only, as a
+  fallback after the native request fails), and reports it nowhere.
+- AI answers are rendered as Markdown only after remote images, vault embeds and `<img>` tags are
+  stripped, so an AI reply cannot silently trigger external requests.
+- Legacy text-annotation/sticky-note sidecar files written by older versions could embed the PDF
+  name in the file name; on startup the plugin renames them to hashed `ann-<hash>` / `notes-<hash>`
+  files in the plugin config folder.
 
 ### What is stored locally
 
@@ -183,7 +191,7 @@ Notes:
 | --- | --- | --- |
 | `<config dir>/plugins/fleur-pdf/data/ann-<hash>.json` | Highlighted text, comments, colour, the PDF's vault-relative path, deletion tombstones | No (config folder, not indexed) |
 | `<config dir>/plugins/fleur-pdf/data/notes-<hash>.json` | Sticky-note text and position | No |
-| `<config dir>/plugins/fleur-pdf/data.json` | Settings and wordbook. API keys land here **only** if you switch the key store away from the system keychain | No |
+| `<config dir>/plugins/fleur-pdf/data.json` | Settings and wordbook. API keys land here **only** if you switch the key store to data.json, or if Obsidian lacks SecretStorage / the keychain write fails (a visible warning is shown in both cases) | No |
 | `FleurPDF/data/annotations/`, `FleurPDF/data/ink/`, `FleurPDF/data/wordbook.json` | Copies used when the optional cross-device toggles are on. **File names include the PDF's base name**; the copies are indexed by Obsidian and carried by whatever sync you use | Yes — only after you enable those toggles |
 | `FleurPDF/ink-debug.json` / `.md` | Pointer/touch event log plus a small metadata header (start time, platform, screen size, pixel ratio, touch-point count — no text, no file names), written only while the recorder command runs | Yes — opt-in |
 | Plugin folder `tesseract/` | Downloaded OCR engine and language data | No |
@@ -192,7 +200,10 @@ Notes:
 
 Keys are stored in Obsidian's system keychain (`SecretStorage`) by default, so they never travel with
 the vault. Only if you explicitly pick "data.json" as the key store are they written in clear text
-into `data.json` (the settings page warns you); switching back removes the plain-text copy.
+into `data.json` (the settings page warns you); switching back removes the plain-text copy. On older
+Obsidian builds without `SecretStorage`, or if the keychain write fails, the plugin falls back to
+plain text in `data.json` (to avoid losing the key) and shows a visible warning; the settings page
+also states the active backend. Any leftover plain-text copy in `data.json` is removed on load.
 
 ## 📖 Usage Guide
 
@@ -386,7 +397,7 @@ npm run build
 4. 如果使用自定义端点，配置 Base URL
 5. 点击"测试连接"验证设置
 
-**安全说明**：主 AI 与视觉模型两把 API Key 默认存入 Obsidian 系统钥匙串（`SecretStorage`），不写入 `data.json`，因此不会随 vault 同步上传；只有在设置里显式把「密钥保存位置」改为 data.json 时，密钥才会以明文随 vault 同步。除调用你所配置的 AI 端点与内置词典源（有道词典 / dictionaryapi.dev，仅发送所查询单词本身）外，插件不向任何服务器发送笔记内容，也没有任何遥测或上报。
+**安全说明**：主 AI 与视觉模型两把 API Key 默认存入 Obsidian 系统钥匙串（`SecretStorage`），不写入 `data.json`，因此不会随 vault 同步上传；只有在设置里显式把「密钥保存位置」改为 data.json 时，密钥才会以明文随 vault 同步。若旧版 Obsidian 不支持 `SecretStorage` 或钥匙串写入失败，插件会回退为把密钥明文保存在 `data.json`（避免丢 Key），并弹出明确提示；设置页也会显示当前实际存储位置。除调用你所配置的 AI 端点与内置词典源（有道词典 / dictionaryapi.dev，仅发送所查询单词本身）外，插件不向任何服务器发送笔记内容，也没有任何遥测或上报。
 
 ### 批注设置
 
@@ -446,7 +457,7 @@ FleurPDF **没有遥测、没有统计、没有崩溃上报，也没有任何自
 
 | 目标 | 触发条件 | 发送内容 | 默认状态 |
 | --- | --- | --- | --- |
-| 你配置的 AI 端点（DeepSeek / OpenAI / 智谱 / Moonshot / 自定义 Base URL） | 点击 **AI 批注**、**询问 AI** 或 **翻译** | **选中的文本** + 内置提示词；不含全文、不含文件路径 | Base URL 指向 DeepSeek，但 API Key 为空，未配置密钥时不会发请求 |
+| 你配置的 AI 端点（DeepSeek / OpenAI / 智谱 / Moonshot / 自定义 Base URL） | 点击 **AI 批注**、**询问 AI**、**翻译**，或在对话中继续追问 | 首轮：**选中的文本** + 内置提示词；追问：完整对话历史（含此前 AI 回答与你的问题），图片模式会附带截取的页面截图；不含全文、不含文件路径 | Base URL 指向 DeepSeek，但 API Key 为空，未配置密钥时不会发请求 |
 | 你自己填的视觉端点（设置 → 截图与 OCR） | 你**主动**对截图执行「视觉模型提取」 | 截取的页面区域图片 + 一句提取指令 | 默认空 → 该通道不可用 |
 | `dict.youdao.com`（默认词典源） | 从选区工具条查词 | **只有那个单词 / 短语**（音频 URL 也只带该词） | 开（词典源 = 有道） |
 | `api.dictionaryapi.dev` | 同上，切到 Free Dictionary 源时 | 只有单词 | 关（默认有道） |
@@ -456,12 +467,14 @@ FleurPDF **没有遥测、没有统计、没有崩溃上报，也没有任何自
 补充说明：
 
 - **本地 OCR 全部在本机完成**：截图与识别结果不会经 OCR 通道上传；截图面板的完整网络说明见英文
-  章节 *Screenshot & OCR (network behaviour declaration)*。
+  章节 *Screenshot & OCR (network behaviour declaration)*。下载的 OCR 引擎文件在写入与加载前会按内置 SHA-256 校验。
 - **AI 请求可能重试**：插件会依次尝试四条传输通道，失败才切换，因此同一段文本可能被发送多次，
   但始终只发往你配置的那个端点。
-- **容忍明文 HTTP**：只填主机名时会被补成 `http://`；除非网络完全可信，请填 `https://` 地址。
+- **未写协议时补全为 `https://`**：显式填写 `http://` 仍兼容，但 API Key 与选中文本会明文传输并弹出提示；除非你控制网络，请使用 `https://`。
 - **批注、便签、笔迹、生词本、跨设备同步都只在本 vault 内读写**，不会上传到任何第三方。
-- 插件会读取系统代理配置以便沿用，但不会把它上报到任何地方。
+- 插件会读取系统代理配置以便沿用（仅桌面端、原生请求失败后回退时），但不会把它上报到任何地方。
+- AI 回答在渲染前会移除远程图片、vault 嵌入与 `<img>` 标签，避免模型输出悄悄触发外部请求。
+- 旧版本写出的文本批注/便签 sidecar 文件名可能含 PDF 书名；启动时插件会把它们重命名为插件配置目录内的哈希键 `ann-<hash>` / `notes-<hash>`。
 
 ### 本地落盘位置
 
@@ -469,7 +482,7 @@ FleurPDF **没有遥测、没有统计、没有崩溃上报，也没有任何自
 | --- | --- | --- |
 | `<配置目录>/plugins/fleur-pdf/data/ann-<哈希>.json` | 高亮文本、注释、颜色、PDF 的 vault 相对路径、删除墓碑 | 否（配置目录，不进索引） |
 | `<配置目录>/plugins/fleur-pdf/data/notes-<哈希>.json` | 便签正文与坐标 | 否 |
-| `<配置目录>/plugins/fleur-pdf/data.json` | 设置与生词本；**仅当**你把密钥存储切到「data.json」时才含明文密钥 | 否 |
+| `<配置目录>/plugins/fleur-pdf/data.json` | 设置与生词本；**仅当**你把密钥存储切到「data.json」，或当前 Obsidian 不支持系统钥匙串 / 钥匙串写入失败时（两种情况都会明确提示）才含明文密钥 | 否 |
 | `FleurPDF/data/annotations/`、`FleurPDF/data/ink/`、`FleurPDF/data/wordbook.json` | 开启跨设备同步后才生成的副本。**文件名含 PDF 基名**，会被 Obsidian 索引并随你的同步工具走 | 是（仅在你开启对应开关后） |
 | `FleurPDF/ink-debug.json` / `.md` | 手写诊断事件流 + 少量元信息（开始时间、平台、屏幕尺寸、像素比、触点数量；不含正文与文件名），只在运行诊断命令期间写入 | 是（手动开启） |
 | 插件目录 `tesseract/` | 下载的 OCR 引擎与语言包 | 否 |
@@ -478,6 +491,8 @@ FleurPDF **没有遥测、没有统计、没有崩溃上报，也没有任何自
 
 API Key 默认存放在 Obsidian 的系统钥匙串（`SecretStorage`），因此不会随 vault 同步。只有你主动
 把密钥存储切到「data.json」时才会以明文写入（设置页会提示）；切回系统钥匙串时会删除明文副本。
+若当前 Obsidian 版本没有 `SecretStorage` 或钥匙串写入失败，密钥会回退为在 `data.json` 中明文保存
+（避免丢 Key），同时弹出明确警告；加载时若发现 `data.json` 残留旧明文副本也会立即清理。
 
 ## 📖 使用指南
 

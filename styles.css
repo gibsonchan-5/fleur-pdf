@@ -2264,6 +2264,21 @@ body.fleur-pdf-mobile .fleur-sidebar-card-type svg {
   z-index: 4;
 }
 
+/* 手写模式下整棵 PDF 容器与便签统一接管触控语义：
+   旧诊断里 7/7 次 pen pointercancel 都发生在非 canvas 目标（.pdf-viewer-container /
+   .spread），页间空隙与便签文字层仍是 touch-action:auto → 笔被浏览器当成拖动滚动
+   并触发 cancel（写字跳屏 / 笔迹中断）。容器也置 none 后由引擎接管：笔落页外不滚动，
+   手指起于页外空白时由最近已挂页的滚动手势驱动（见 nearestSurface）。 */
+body.fleur-pdf-mobile.fleur-pdf-ink-active .pdf-viewer-container,
+body.fleur-pdf-mobile.fleur-pdf-ink-active .pdfViewer,
+body.fleur-pdf-mobile.fleur-pdf-ink-active .pdfViewer .spread,
+body.fleur-pdf-mobile.fleur-pdf-ink-active .pdf-viewer-container .spread,
+body.fleur-pdf-mobile.fleur-pdf-ink-active .page,
+body.fleur-pdf-mobile.fleur-pdf-ink-active .fleur-pdf-note,
+body.fleur-pdf-mobile.fleur-pdf-ink-active .fleur-pdf-note-text {
+  touch-action: none;
+}
+
 /* ===== 直尺（手写模式可选工具，Apple Notes 式透明刻度尺）=====
    挂在 pdf.js viewer 根上，随内容滚动。拖尺身移动、拖右端圆钮旋转、
    拖左右两端调长短（锚另一端）；尺子躺在线的下方，工作边是尺身上缘，

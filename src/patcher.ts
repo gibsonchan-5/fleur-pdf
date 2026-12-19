@@ -13,6 +13,7 @@ import { AIChatPanel } from './ai-chat-modal';
 import { markdownToPlain } from './md-utils';
 import { normalizeWhitespace } from './text-utils';
 import { withAlpha } from './color-utils';
+import { safeHexColor } from './sanitize';
 import { getFleurDictBridge, isDictWord, type FleurDictBridge } from './dict-bridge';
 import { StandaloneDictPopup } from './standalone-dict';
 
@@ -56,6 +57,14 @@ interface SelectionSnapshot {
   endPage?: number;
   timestamp: number;
   pages: PageSelection[];
+}
+
+/** 视口坐标系下的选区包围盒（range.getBoundingClientRect 的并集，单位 CSS px）。 */
+interface SelectionBox {
+  left: number;
+  top: number;
+  right: number;
+  bottom: number;
 }
 
 /**
@@ -119,10 +128,10 @@ function iconCopy(c: Node) {
 }
 /** 是否**真机**移动端（Platform.isMobile）。
  *
- * 文字批注菜单（选区自动弹出、面板 DOM、底部定位、点按清除）一律只认它：
+ * 文字批注菜单（选区自动弹出、面板 DOM、贴选区定位、点按清除）一律只认它：
  * 桌面端——包括开启「桌面端手写批注」时——菜单保持桌面语义（右键光标近点
  * 弹出、桌面款 DOM 与 1.5.15 一致）。desktopInk 只接管手写批注 UI，不该把
- * 触屏才需要的菜单行为（底部居中避滑杆、无右键的入口）带进桌面。
+ * 触屏才需要的菜单行为（贴选区避滑杆、无右键的入口）带进桌面。
  * 1.8.x 曾按 body 类门控，desktopInk 开启后菜单跟着走移动款、且选区自动弹
  * 与右键各弹一次（先底部后近点），属回归，已收回。
  */
@@ -229,9 +238,9 @@ export class PDFPatcher {
   private lastAutoMenuKey = '';
   /**
    * 移动端选区菜单的记忆位置（1.7.15）：用户拖拽把手后记录面板左上角（CSS px），
-   * 之后每次自动弹出都落在这里，而不是默认的屏幕底部居中。会话级 —— 存在插件实例
+   * 之后每次自动弹出都落在这里，而不是默认的贴着选区弹出。会话级 —— 存在插件实例
    * 字段里，不写 data.json：面板是临时 UI，重启回默认位置是合理锚点，也让「拖动
-   * 记忆」这个行为不产生任何持久化数据。没拖过为 null → 维持 1.7.12 的底部居中。
+   * 记忆」这个行为不产生任何持久化数据。没拖过为 null → 默认贴着选区（上方优先）。
    */
   private mobileMenuPos: { x: number; y: number } | null = null;
   /** 当前打开的浮动面板（同一时刻只允许一个，选区连续变化时会重建）。 */
@@ -330,7 +339,7 @@ export class PDFPatcher {
     // 于是批注菜单永远不出现（真机 0.3.0 反馈：选中了文字，但没有任何菜单）。
     // 改用 `selectionchange` 驱动 —— 选区**停手 300ms** 后自动弹出，与手势类型无关。
     // ⚠️ 只在真机注册：桌面端（含「桌面端手写批注」模式）有真右键，菜单走右键
-    // 近点通道，不该在拖选后自动弹底部菜单（1.8.x 回归，见 isRealMobile 注释）。
+    // 近点通道，不该在拖选后自动弹选区菜单（1.8.x 回归，见 isRealMobile 注释）。
     //
     // ⚠️ 只挂这一个监听，与 FleurEPUB 一字不差。0.4.4 曾额外挂 touchstart/move/end
     // 做「手势静默期」，但拖原生选择手柄时 WebView 根本不向页面派发这些事件，
@@ -592,7 +601,7 @@ export class PDFPatcher {
     const nums = pages.map(p => p.getAttribute('data-page-number')).filter(Boolean);
 
     const lines: string[] = [];
-    lines.push(`文件：${file?.path ?? '（无活动文件）'}`);
+    lines.push(`文件：${file ? '已打开 PDF（路径已隐藏）' : '（无活动文件）'}`);
     lines.push(`PDF 容器：${viewer ? '已找到' : '未找到'}`);
     lines.push(`.page 元素：${pages.length} 个（含文本 ${withText.length} 个）`);
     const dupes = Array.from(new Set(nums.filter((n, i) => nums.indexOf(n) !== i)));
@@ -630,7 +639,7 @@ export class PDFPatcher {
       data = await this.plugin.annSync.pullMerge(filePath, this.plugin.store, data);
       if (epoch !== this.restoreEpoch) return;
     } catch (e) {
-      console.warn('[FleurPDF ann-sync] 恢复前合并失败（按本地数据继续）:', e);
+      console.warn('[FleurPDF ann-sync] 恢复前合并失败（按本地数据继续）');
     }
     // 删除墓碑过滤：store 里不该再出现的已删标注（在途写入回写 / 同步拉回旧版）
     // 一律跳过并写回净化后的数据 —— 没有这层，删除后「过不久又复活」无从根除。
@@ -654,7 +663,7 @@ export class PDFPatcher {
       // 不再怀疑（用户清空批注也走这条路径，多跑的一轮幂等无害）。
       const known = this.lastKnownAnnCount.get(filePath) ?? 0;
       if (known > 0) {
-        console.warn(`[FleurPDF] restore: ${filePath} 读到 0 条标注，但会话内已知 ${known} 条 —— 2s 后复查（疑似 sidecar 读取时序）`);
+        console.warn(`[FleurPDF] restore: 读到 0 条标注，但会话内已知 ${known} 条 —— 2s 后复查（疑似 sidecar 读取时序）`);
         this.lastKnownAnnCount.set(filePath, 0);
         window.setTimeout(() => {
           if (this.currentPagePath === filePath) void this.restoreAnnotationsForFile(filePath, 0);
@@ -750,7 +759,7 @@ export class PDFPatcher {
       }
 
       if (ann.type === 'highlight' || ann.type === 'comment') {
-        const hlColor = ann.color || '#FFC107';
+        const hlColor = safeHexColor(ann.color, '#FFC107');
         const hlFill = withAlpha(hlColor, this.plugin.settings.highlightOpacity ?? 100);
         allSegments.forEach((seg) => {
           this.wrapAndStyle(seg, (el) => {
@@ -1041,12 +1050,12 @@ export class PDFPatcher {
       e.preventDefault();
       e.stopPropagation();
       // 真机移动端：长按选词时 WebView 会**先**派发 contextmenu（此刻选区就是
-      // 刚选中的那个词），走下面的近点定位就近弹出；约 300ms 后 selectionchange
-      // 稳定，自动路径又弹一次底部居中 —— 真机表现即「先就近、很快变居中」，
-      // 每次选词都跳一遍。修法：真机上把长按菜单并入选区自动唤起通道（autoKey
-      // 非空 ⇒ 同款底部居中定位 + 同款「选区变化即收起」），一次弹出不再跳位；
-      // 同时登记选区指纹，稳定判定跑 syncMobileMenuWithSelection 时同指纹
-      // 不再重建面板（否则仍会闪一次）。桌面端右键近点语义不变。
+      // 刚选中的那个词），约 300–600ms 后 selectionchange 稳定自动路径还会再判定
+      // 一次 —— 两条路径若用不同定位（旧版：近点 vs 底部居中）每次选词都会跳一遍。
+      // 现在真机把长按菜单并入选区自动唤起通道（autoKey 非空），两条路径共用同款
+      // 贴选区定位与「选区变化即收起」，一次弹出不再跳位；同时登记选区指纹，
+      // 稳定判定跑 syncMobileMenuWithSelection 时同指纹不再重建面板（避免闪烁）。
+      // 桌面端右键近点语义不变。
       if (Platform.isMobile) {
         const autoKey = PDFPatcher.selectionKey();
         if (autoKey) this.lastAutoMenuKey = autoKey;
@@ -1116,6 +1125,60 @@ export class PDFPatcher {
     return `${ text.length }|${ text.slice(0, 48) }`;
   }
 
+  /** 当前选区的视口包围盒（range 的 getBoundingClientRect 并集）；无选区 / 取不到返回 null。 */
+  private static currentSelectionBox(): SelectionBox | null {
+    const sel = window.getSelection();
+    if (!sel || sel.isCollapsed || sel.rangeCount === 0) return null;
+    try {
+      const r = sel.getRangeAt(0).getBoundingClientRect();
+      if (!(r.width > 0) && !(r.height > 0)) return null;
+      if (![r.left, r.top, r.right, r.bottom].every(Number.isFinite)) return null;
+      return { left: r.left, top: r.top, right: r.right, bottom: r.bottom };
+    } catch {
+      return null;
+    }
+  }
+
+  /**
+   * 移动端选区菜单的贴选区定位（返回面板左上角，保证夹在视口内）。
+   *
+   * 优先放在选区**上方** 8px：Android 选区两端的原生拖拽滑杆从选区下角向下伸，
+   * 上方不挡滑杆、离正文最近；上方放不下（选区靠屏幕顶部等）再放到选区下方，
+   * 并预留 44px 给选区滑杆（与旧 rect.bottom+44 的避让量级一致）。上下都放不下
+   *（超长选区 / 小屏）时贴空间更大的一侧边缘。水平方向以选区中线对齐并夹回视口。
+   */
+  private static placeNearSelection(
+    sel: SelectionBox,
+    panel: { width: number; height: number },
+    vw: number,
+    vh: number,
+  ): { x: number; y: number } {
+    const MARGIN = 8;
+    const GAP_ABOVE = 8;
+    const HANDLE_CLEARANCE_BELOW = 44;
+    const pw = panel.width;
+    const ph = panel.height;
+    const maxX = Math.max(MARGIN, vw - pw - MARGIN);
+    const maxY = Math.max(MARGIN, vh - ph - MARGIN);
+    // 水平：选区中线对齐面板中线，再夹回视口
+    const cx = (sel.left + sel.right) / 2;
+    const x = Math.min(Math.max(MARGIN, cx - pw / 2), maxX);
+    // 多行 / 跨屏选区：先把上下边界夹进视口，按可见部分判断上下空间
+    const top = Math.min(Math.max(0, sel.top), vh);
+    const bottom = Math.min(Math.max(0, sel.bottom), vh);
+    let y: number;
+    if (top - ph - GAP_ABOVE >= MARGIN) {
+      y = top - ph - GAP_ABOVE;
+    } else if (bottom + HANDLE_CLEARANCE_BELOW + ph <= vh - MARGIN) {
+      y = bottom + HANDLE_CLEARANCE_BELOW;
+    } else {
+      const spaceAbove = top - MARGIN;
+      const spaceBelow = vh - MARGIN - bottom;
+      y = spaceAbove >= spaceBelow ? MARGIN : maxY;
+    }
+    return { x, y: Math.min(Math.max(MARGIN, y), maxY) };
+  }
+
   /**
    * 选区稳定后同步批注面板：有选区就弹（或保持），没选区就收。
    *
@@ -1165,8 +1228,13 @@ export class PDFPatcher {
     this.lastAutoMenuKey = key;
 
     const rect = range.getBoundingClientRect();
-    // ↓ 44px：Android 选区两端的原生拖拽滑杆有 ~36px 高、从选区下角向下伸，
-    // 10px 的旧间距会让菜单正好压在滑杆上（真机反馈「滑杆挡住菜单」）。
+    const selBox: SelectionBox | null =
+      rect.width > 0 || rect.height > 0
+        ? { left: rect.left, top: rect.top, right: rect.right, bottom: rect.bottom }
+        : null;
+    // 真机移动端面板默认贴着选区弹（见 showContextMenu / placeNearSelection）；
+    // 这里传入 _x/_y 只作取不到选区包围盒时的兜底锚点：+44px 是给 Android 选区
+    // 下方原生拖拽滑杆留的避让量（滑杆约 36px 高，从选区下角向下伸）。
     void this.showContextMenu(
       Math.min(Math.max(8, rect.left + rect.width / 2), Math.max(8, window.innerWidth - 8)),
       rect.bottom + 44,
@@ -1177,6 +1245,7 @@ export class PDFPatcher {
       // 内部有一句同步的 hideContextMenu()（单实例清理），会把刚赋的值清成空串，
       // 于是「选区一变就收面板」的判定永远不成立。
       key,
+      selBox,
     );
   }
 
@@ -1267,10 +1336,15 @@ export class PDFPatcher {
     hitAnnIds: string[] = [],
     /** 非空表示「这是选区自动唤起的面板」，值即该选区的指纹（见 openAutoKey）。 */
     autoKey = '',
+    /** 调用方已取好的选区包围盒（视口坐标）；缺省时这里按活选区现取一次。 */
+    selBox?: SelectionBox | null,
   ) {
     // 本次请求的代际。下面有 await，快速连续选字时可能多个请求同时在途，
     // 而它们的耗时不定 —— 可能出现「旧快照后落地、盖掉新面板」。await 之后校验一次。
     const epoch = ++this.contextMenuEpoch;
+    // 移动端贴选区定位的锚点：必须在 await 之前取（await 期间选区可能塌缩 / 变化）
+    const anchorBox =
+      autoKey !== '' && isRealMobile() ? (selBox ?? PDFPatcher.currentSelectionBox()) : null;
 
     const s = this.plugin.settings;
     const underlineColor = s.underlineColor || '#6B0000';
@@ -1310,7 +1384,7 @@ export class PDFPatcher {
     /** 关闭当前面板（各按钮动作完成后统一走它，保证 openPanel 被清空）。 */
     const close = () => this.hideContextMenu();
 
-    // 拖拽把手：菜单默认在屏幕底部弹出（1.7.11 起），可能仍需要临时避让 —— 用户可拖走。
+    // 拖拽把手：菜单默认贴着选区弹出，可能仍需要临时避让 —— 用户可拖走，落点会被记住。
     // 只认把手，按钮区交互不受影响（与手写笔盒的把手语义一致）。
     // ⚠️ 仅移动端创建：桌面端面板 DOM 与 1.5.15 保持一致。
     if (isRealMobile()) {
@@ -1521,23 +1595,28 @@ export class PDFPatcher {
 
     let posX = _x;
     let posY = _y;
+    let placed = false;
 
     if (autoKey !== '' && isRealMobile()) {
-      // 1.7.11：选区自动唤起的菜单默认**屏幕底部居中**。旧逻辑贴着选区下缘弹
-      // （rect.bottom+44 再夹视口），选区一落到屏幕下半部分，面板就被夹回来
-      // 压住正文和选择滑杆 —— 真机反馈「就近弹出干扰选中文本」。底部居中是
-      // 阅读器的通行做法（微信读书同款），天然远离滑杆与选区。
-      // 1.7.15：用户拖拽把手后记住落点，之后每次弹出都落在记忆位置（夹紧当前
-      // 视口）—— 拖走是用户对「我想让它待在哪」的直接表达，该被记住。
+      // 移动端选区菜单：
+      //   · 用户拖拽过把手 → 沿用拖拽落点 mobileMenuPos（夹紧视口，会话级记忆）；
+      //   · 否则默认贴着选区弹：优先选区上方 8px（不挡 Android 选区下方原生滑杆、
+      //     离正文最近）；上方放不下时放选区下方并预留 44px 滑杆避让；水平以选区
+      //     中线对齐。长按选词与选区稳定后的自动路径共用这一套定位，不再跳位。
       const saved = this.mobileMenuPos;
       if (saved) {
         posX = Math.max(8, Math.min(saved.x, vw - panelRect.width - 8));
         posY = Math.max(8, Math.min(saved.y, vh - panelRect.height - 8));
-      } else {
-        posX = (vw - panelRect.width) / 2;
-        posY = vh - panelRect.height - 8;
+        placed = true;
+      } else if (anchorBox) {
+        const p = PDFPatcher.placeNearSelection(anchorBox, panelRect, vw, vh);
+        posX = p.x;
+        posY = p.y;
+        placed = true;
       }
-    } else {
+    }
+    if (!placed) {
+      // 桌面端右键近点定位；移动端取不到选区包围盒时也走这里（按 _x/_y 兜底）。
       if (_x + panelRect.width > vw - 8) {
         posX = vw - panelRect.width - 8;
       }
@@ -1825,14 +1904,15 @@ export class PDFPatcher {
     filePath?: string | null, endPage?: number
   ): Promise<string> {
     // 先保存数据（文本锚点制：数据是源头，显示可随时重建）
-    const annId = await this.saveAnnotation(text, pageNum, color, type, undefined, undefined, filePath, endPage, computeSelectionPos(pages));
+    const safeColor = safeHexColor(color, '#D4A017');
+    const annId = await this.saveAnnotation(text, pageNum, safeColor, type, undefined, undefined, filePath, endPage, computeSelectionPos(pages));
     if (!annId) return '';
 
     const styleFn = (el: HTMLElement) => {
-      el.setCssStyles({ background: withAlpha(color, this.plugin.settings.highlightOpacity ?? 100) });
+      el.setCssStyles({ background: withAlpha(safeColor, this.plugin.settings.highlightOpacity ?? 100) });
       el.addClass('fleur-highlight');
       el.dataset['annId'] = annId;
-      el.dataset['annColor'] = color;
+      el.dataset['annColor'] = safeColor;
     };
     let spans = this.styleAllPages(pages, styleFn);
     if (spans.length === 0) {
@@ -1858,13 +1938,14 @@ export class PDFPatcher {
     style: UnderlineStyle, color: string,
     filePath?: string | null, endPage?: number
   ): Promise<string> {
-    const annId = await this.saveAnnotation(text, pageNum, color, 'underline', undefined, style, filePath, endPage, computeSelectionPos(pages));
+    const safeColor = safeHexColor(color, '#6B0000');
+    const annId = await this.saveAnnotation(text, pageNum, safeColor, 'underline', undefined, style, filePath, endPage, computeSelectionPos(pages));
     if (!annId) return '';
 
     const styleFn = (el: HTMLElement) => {
       el.addClass('fleur-underline');
       el.addClass(style === 'wavy' ? 'fleur-underline-wavy' : 'fleur-underline-solid');
-      el.setCssProps({ '--fleur-underline-color': color });
+      el.setCssProps({ '--fleur-underline-color': safeColor });
       el.dataset['annId'] = annId;
     };
     let spans = this.styleAllPages(pages, styleFn);
@@ -1912,7 +1993,7 @@ export class PDFPatcher {
   // ════════════════════════════════════════════
 
   private showCommentDialog(text: string, pageNum: number, pages: PageSelection[], filePath?: string | null, endPage?: number) {
-    const hlColor = this.plugin.settings.highlightColors[0] || '#D4A017';
+    const hlColor = safeHexColor(this.plugin.settings.highlightColors[0], '#D4A017');
     const path = filePath ?? this.plugin.app.workspace.getActiveFile()?.path ?? null;
 
     const modal = new Modal(this.plugin.app);
@@ -2352,7 +2433,7 @@ export class PDFPatcher {
     const path = anchor.filePath ?? this.plugin.app.workspace.getActiveFile()?.path;
     if (!path) { new Notice('未找到当前文件'); return false; }
 
-    const color = this.plugin.settings.highlightColors[0] || '#D4A017';
+    const color = safeHexColor(this.plugin.settings.highlightColors[0], '#D4A017');
     const annId = this.plugin.generateId();
     await this.plugin.store.addAnnotation(path, {
       id: annId,
@@ -2397,7 +2478,7 @@ export class PDFPatcher {
   refreshHighlightOpacity(): void {
     const pct = this.plugin.settings.highlightOpacity ?? 100;
     document.querySelectorAll<HTMLElement>('.fleur-highlight[data-ann-color]').forEach((el) => {
-      el.setCssStyles({ background: withAlpha(el.dataset['annColor'] || '', pct) });
+      el.setCssStyles({ background: withAlpha(safeHexColor(el.dataset['annColor'], '#FFC107'), pct) });
     });
   }
 

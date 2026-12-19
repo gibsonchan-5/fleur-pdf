@@ -35,14 +35,28 @@ const TESSERACT_JS_VERSION = '5.1.1';
 const TESSERACT_CORE_VERSION = '5.1.1';
 const ENGINE_CDN = `https://cdn.jsdelivr.net/npm`;
 
-/** 引擎文件清单：vault 内相对路径 ← CDN 路径。 */
-const ENGINE_FILES: ReadonlyArray<{ rel: string; url: string }> = [
-	{ rel: 'tesseract/worker.min.js', url: `${ENGINE_CDN}/tesseract.js@${TESSERACT_JS_VERSION}/dist/worker.min.js` },
-	{ rel: 'tesseract/core/tesseract-core-simd-lstm.wasm.js', url: `${ENGINE_CDN}/tesseract.js-core@${TESSERACT_CORE_VERSION}/tesseract-core-simd-lstm.wasm.js` },
-	{ rel: 'tesseract/core/tesseract-core-simd-lstm.wasm', url: `${ENGINE_CDN}/tesseract.js-core@${TESSERACT_CORE_VERSION}/tesseract-core-simd-lstm.wasm` },
-	{ rel: 'tesseract/core/tesseract-core-lstm.wasm.js', url: `${ENGINE_CDN}/tesseract.js-core@${TESSERACT_CORE_VERSION}/tesseract-core-lstm.wasm.js` },
-	{ rel: 'tesseract/core/tesseract-core-lstm.wasm', url: `${ENGINE_CDN}/tesseract.js-core@${TESSERACT_CORE_VERSION}/tesseract-core-lstm.wasm` },
+/** 引擎文件清单：vault 内相对路径 ← CDN 路径 + 固定 SHA-256（落盘前校验，防上游/CDN 投毒）。 */
+const ENGINE_FILES: ReadonlyArray<{ rel: string; url: string; sha256: string }> = [
+	{ rel: 'tesseract/worker.min.js', url: `${ENGINE_CDN}/tesseract.js@${TESSERACT_JS_VERSION}/dist/worker.min.js`, sha256: 'aca1229639fc9907d86f96e825955a2b7c5716d17f3bc3acd71f9c7ab66181fc' },
+	{ rel: 'tesseract/core/tesseract-core-simd-lstm.wasm.js', url: `${ENGINE_CDN}/tesseract.js-core@${TESSERACT_CORE_VERSION}/tesseract-core-simd-lstm.wasm.js`, sha256: 'ce20eda9533cbed1e6c2b4276fbae1e0adc61b6754b5513084be601787b457cf' },
+	{ rel: 'tesseract/core/tesseract-core-simd-lstm.wasm', url: `${ENGINE_CDN}/tesseract.js-core@${TESSERACT_CORE_VERSION}/tesseract-core-simd-lstm.wasm`, sha256: '66b601224a0c4a8977bc9d92dd39841189f9ca22cc4122fcd7208cdb0961eeef' },
+	{ rel: 'tesseract/core/tesseract-core-lstm.wasm.js', url: `${ENGINE_CDN}/tesseract.js-core@${TESSERACT_CORE_VERSION}/tesseract-core-lstm.wasm.js`, sha256: '8f04aa0cc81e7bde33f80e92fa01a7a665f0b4884d098acf5de9c7104a11dfaa' },
+	{ rel: 'tesseract/core/tesseract-core-lstm.wasm', url: `${ENGINE_CDN}/tesseract.js-core@${TESSERACT_CORE_VERSION}/tesseract-core-lstm.wasm`, sha256: '5db58ea4d1bd4256be81e8ae3b4fa226c4625dfba1850b1b3308dbf3700e9929' },
 ];
+
+/** 计算 ArrayBuffer 的 SHA-256（hex）。环境缺少 WebCrypto 时返回 null，由调用方拒绝落盘。 */
+async function sha256Hex(buf: ArrayBuffer): Promise<string | null> {
+	try {
+		const subtle = globalThis.crypto?.subtle;
+		if (!subtle?.digest) return null;
+		const digest = await subtle.digest('SHA-256', buf);
+		return Array.from(new Uint8Array(digest))
+			.map((b) => b.toString(16).padStart(2, '0'))
+			.join('');
+	} catch {
+		return null;
+	}
+}
 
 export class OcrEngine {
 	/** 按「语言组合」缓存 worker：同组合复用，换语言重建（切换成本一次性）。 */
@@ -153,7 +167,7 @@ export class OcrEngine {
 		if (!(adapter instanceof FileSystemAdapter)) {
 			throw new Error('当前存储适配器不支持本地 OCR（需要文件系统 vault）');
 		}
-		const missing: { rel: string; url: string }[] = [];
+		const missing: Array<{ rel: string; url: string; sha256: string }> = [];
 		for (const f of ENGINE_FILES) {
 			if (!(await adapter.exists(`${this.plugin.manifest.dir}/${f.rel}`))) missing.push(f);
 		}
@@ -170,6 +184,14 @@ export class OcrEngine {
 			const buf = await requestUrl({ url: f.url, method: 'GET' }).arrayBuffer;
 			if (!buf || buf.byteLength === 0) {
 				throw new Error(`OCR 引擎文件下载失败（${f.rel}），请检查网络后重试`);
+			}
+			// 落盘前校验 SHA-256：版本锁定 + HTTPS 之外再防一层上游/CDN 内容被替换
+			const actual = await sha256Hex(buf);
+			if (!actual) {
+				throw new Error('当前环境不支持 SHA-256 校验，已拒绝写入 OCR 引擎文件');
+			}
+			if (actual !== f.sha256) {
+				throw new Error(`OCR 引擎文件校验失败（${f.rel}），已拒绝写入；请检查网络或代理`);
 			}
 			const path = `${this.plugin.manifest.dir}/${f.rel}`;
 			// 一层层确保目录存在（adapter 不会自动建目录）

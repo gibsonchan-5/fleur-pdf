@@ -17,7 +17,7 @@
  *   · 境外用户体验对齐：回退通道同样走 SSE 逐块解析，不牺牲打字机效果。
  *   · 改动不外溢：只动模型连接，标注、PDF 与界面逻辑不碰。
  */
-import { requestUrl } from 'obsidian';
+import { Notice, requestUrl } from 'obsidian';
 import type FleurPDFPlugin from './main';
 import {
   TransportError,
@@ -25,6 +25,7 @@ import {
   detectSystemProxy,
   extractNonStreamContent,
   invalidateProxyCache,
+  isLoopbackHost,
   isNodeTransportAvailable,
   nodeChatStream,
   resolveChatEndpoint,
@@ -43,6 +44,8 @@ type ChannelName = 'fetch' | 'node';
  * 省掉那次必然失败的请求（对官方端点而言，这次请求会真的打到服务端并消耗额度）。
  */
 const channelHints = new Map<string, { channel: ChannelName; at: number }>();
+/** 已提示过「明文 HTTP 端点」的 endpoint，避免每次发送都弹 Notice。 */
+const warnedHttpEndpoints = new Set<string>();
 
 function readChannelHint(endpoint: string): ChannelName | null {
   const hit = channelHints.get(endpoint);
@@ -103,6 +106,16 @@ export class AIService {
       'Content-Type': 'application/json',
       'Authorization': `Bearer ${apiKey}`,
     };
+    // 非本机回环的明文 HTTP 端点：Key 与正文会明文过网，每个端点每会话提醒一次
+    try {
+      const parsedEndpoint = new URL(endpoint);
+      if (parsedEndpoint.protocol === 'http:' && !isLoopbackHost(parsedEndpoint.hostname) && !warnedHttpEndpoints.has(endpoint)) {
+        warnedHttpEndpoints.add(endpoint);
+        new Notice('FleurPDF：当前 AI 端点使用明文 HTTP，API Key 与选中文本将明文传输；请改用 HTTPS 端点', 8000);
+      }
+    } catch {
+      /* 无效 URL 交由后续通道如实报错 */
+    }
     const payload = JSON.stringify({ model, messages, stream: true, temperature });
 
     let emitted = false;

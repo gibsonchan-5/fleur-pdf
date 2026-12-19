@@ -142,7 +142,7 @@ export class NoteStore {
       const parsed = JSON.parse(await adapter.read(filePath));
       if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) return null;
       if (parsed.file !== pdfPath) {
-        console.warn('[FleurPDF] 便签 sidecar 归属不符，已忽略', filePath, '记录归属:', parsed.file, '当前文件:', pdfPath);
+        console.warn('[FleurPDF] 便签 sidecar 归属不符，已忽略');
         return null;
       }
       return {
@@ -175,9 +175,9 @@ export class NoteStore {
         exportPath: legacy.exportPath,
       }));
       await adapter.remove(legacyPath);
-      console.debug('[FleurPDF] 便签 sidecar 已迁移到新键', pdfPath);
-    } catch (e) {
-      console.warn('[FleurPDF] 便签 sidecar 迁移失败（旧键保留，下次重试）', pdfPath, e);
+      console.debug('[FleurPDF] 便签 sidecar 已迁移到新键');
+    } catch {
+      console.warn('[FleurPDF] 便签 sidecar 迁移失败（旧键保留，下次重试）');
     }
     return legacy;
   }
@@ -219,5 +219,56 @@ export class NoteStore {
     } catch {
       /* 同样忽略 */
     }
+  }
+
+  /**
+   * 启动时一次性迁移旧版带书名文件名的便签 sidecar（notes-<有损键>.json）。
+   * 只处理 notes- 开头且内部 file 合法的旧键文件；新哈希键、无归属或目标已存在跳过。
+   */
+  async migrateLegacyFiles(): Promise<number> {
+    const adapter = this.app.vault.adapter as unknown as {
+      exists(p: string): Promise<boolean>;
+      list?(p: string): Promise<{ files?: string[] }>;
+      read(p: string): Promise<string>;
+      write(p: string, s: string): Promise<void>;
+      remove(p: string): Promise<void>;
+    };
+    if (typeof adapter.list !== 'function') return 0;
+    let listed: { files?: string[] };
+    try {
+      if (!(await adapter.exists(this.baseDir))) return 0;
+      listed = await adapter.list(this.baseDir);
+    } catch {
+      return 0;
+    }
+    let migrated = 0;
+    for (const full of listed.files ?? []) {
+      const base = full.split('/').pop() ?? '';
+      if (!base.startsWith('notes-') || !base.endsWith('.json')) continue;
+      try {
+        const raw = await adapter.read(full);
+        const parsed = JSON.parse(raw) as { version?: unknown; file?: unknown; notes?: unknown; exportPath?: unknown };
+        if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) continue;
+        const file = typeof parsed.file === 'string' ? parsed.file : '';
+        if (!file) continue;
+        const target = this.pathFor(file);
+        const targetBase = target.split('/').pop() ?? '';
+        if (targetBase === base) continue; // 已是新哈希键
+        if (await adapter.exists(target)) continue;
+        const payload = {
+          version: 1,
+          file,
+          updated: Date.now(),
+          notes: sanitizeNotes(parsed.notes),
+          exportPath: typeof parsed.exportPath === 'string' ? parsed.exportPath : '',
+        };
+        await adapter.write(target, JSON.stringify(payload));
+        await adapter.remove(full);
+        migrated++;
+      } catch {
+        /* 单文件失败跳过（旧文件保留） */
+      }
+    }
+    return migrated;
   }
 }

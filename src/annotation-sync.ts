@@ -17,6 +17,7 @@
 
 import type { App } from 'obsidian';
 import type { Annotation, AIResult, PDFAnnotationData } from './types';
+import { sanitizeAnnotation, sanitizeAIResult, sanitizeTombstoneMap } from './sanitize';
 
 /** vault 内同步副本目录（非隐藏，随 Remotely Save / iCloud 等跨设备）。 */
 export const ANN_SYNC_DIR = 'FleurPDF/data/annotations';
@@ -162,14 +163,35 @@ export class AnnotationSync {
 		try {
 			const raw = await this.app.vault.adapter.read(path);
 			if (!raw) return null;
-			const v = JSON.parse(raw) as AnnSyncFile;
+			const v = JSON.parse(raw) as Partial<AnnSyncFile> | null;
 			if (!v || typeof v !== 'object' || v.version !== 1) return null;
-			return v;
-		} catch (e) {
-			const msg = e instanceof Error ? e.message : String(e);
-			if (!/ENOENT|no such file|not exist|404/i.test(msg)) {
-				console.warn('[FleurPDF ann-sync] 同步副本解析失败，将按空处理', path, e);
+			// 同步副本是 vault 内普通 JSON（可能被同步账号 / 手工编辑篡改）：
+			// 读入即按字段白名单净化，后续渲染/导出不再信任原始内容。
+			const annotations: Annotation[] = [];
+			if (Array.isArray(v.annotations)) {
+				for (const item of v.annotations) {
+					const clean = sanitizeAnnotation(item);
+					if (clean) annotations.push(clean);
+				}
 			}
+			let aiResults: AIResult[] | undefined;
+			if (Array.isArray(v.aiResults)) {
+				aiResults = [];
+				for (const item of v.aiResults) {
+					const clean = sanitizeAIResult(item);
+					if (clean) aiResults.push(clean);
+				}
+			}
+			return {
+				version: 1,
+				file: typeof v.file === 'string' ? v.file : '',
+				updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : '',
+				annotations,
+				...(aiResults ? { aiResults } : {}),
+				tombstones: sanitizeTombstoneMap(v.tombstones),
+			};
+		} catch {
+			console.warn('[FleurPDF ann-sync] 同步副本读取失败，将按空处理');
 			return null;
 		}
 	}
@@ -192,7 +214,7 @@ export class AnnotationSync {
 			if (!(await adapter.exists(dir))) await adapter.mkdir(dir);
 			await adapter.write(path, JSON.stringify(data));
 		} catch (e) {
-			console.warn('[FleurPDF ann-sync] 同步副本写入失败（不影响本地批注）', path, e);
+			console.warn('[FleurPDF ann-sync] 同步副本写入失败（不影响本地批注）');
 		}
 	}
 

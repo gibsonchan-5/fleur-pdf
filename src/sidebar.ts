@@ -5,6 +5,7 @@ import type { Annotation, PDFAnnotationData } from './types';
 import { AIService } from './ai-service';
 import { markdownToPlain } from './md-utils';
 import { normalizeWhitespace } from './text-utils';
+import { escapeHtml, safeHexColor } from './sanitize';
 import { resolveSystemPrompt } from './ai-prompts';
 import type { SearchResult } from './search';
 
@@ -434,7 +435,7 @@ export class SidebarView extends ItemView {
     // 顶部色条
     const bar = card.createDiv();
     bar.addClass('fleur-sidebar-card-bar');
-    bar.setCssProps({ '--fleur-bar-color': ann.color || (ann.type === 'underline' ? '#E8590C' : '#FFC107') });
+    bar.setCssProps({ '--fleur-bar-color': safeHexColor(ann.color, ann.type === 'underline' ? '#E8590C' : '#FFC107') });
 
     // 主体
     const main = card.createDiv();
@@ -978,23 +979,25 @@ export class SidebarView extends ItemView {
         this.sortAnnotations(grouped.get(pageNum)!).forEach(ann => {
           // ann.text / ann.comment 在写入存储时已 normalizeWhitespace 收敛为单行；
           // 此处再兜底 normalize 一次以兼容历史数据（避免 ==...== 跨段被切断）。
-          const annText = normalizeWhitespace(ann.text);
+          // 导出的是原始 HTML（margin/span 样式），PDF 文本或同步副本可能含标签：
+          // 文本必须 HTML 转义，颜色只允许严格 hex（见 src/sanitize.ts）。
+          const annText = escapeHtml(normalizeWhitespace(ann.text));
           const annComment = ann.comment ? normalizeWhitespace(ann.comment) : '';
           if (ann.type === 'highlight') {
             // 高亮：保留 PDF 中的具体底色（默认用 settings.highlightColors[0]）
-            const hlColor = ann.color || '#FFC107';
+            const hlColor = safeHexColor(ann.color, '#FFC107');
             const fg = pickReadableFg(hlColor);
             md += `<span style="background-color:${hlColor};color:${fg};padding:0 2px;border-radius:2px">${annText}</span>\n\n`;
           } else if (ann.type === 'underline') {
             // 划线：保留 PDF 中的具体下划线颜色，wavy 用波浪线
-            const ulColor = ann.color || '#E8590C';
+            const ulColor = safeHexColor(ann.color, '#E8590C');
             const style = ann.underlineStyle === 'wavy' ? 'wavy' : 'solid';
             md += `<span style="text-decoration:underline;text-decoration-color:${ulColor};text-decoration-style:${style}">${annText}</span>\n\n`;
           } else {
             md += `<span style="color:var(--text-muted)">${annText}</span>\n\n`;
           }
           if (annComment) {
-            md += `> ${annComment}\n\n`;
+            md += `> ${escapeHtml(annComment)}\n\n`;
           }
           md += `---\n\n`;
         });

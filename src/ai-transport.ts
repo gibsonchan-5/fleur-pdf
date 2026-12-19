@@ -381,7 +381,8 @@ async function openTunnel(
   try {
     parsed = new URL(proxyUrl);
   } catch {
-    throw new TransportError('network', `代理地址无效：${proxyUrl}`);
+    // 不回显 proxyUrl：环境变量代理可能带 user:pass@，错误文本会进入 UI / 日志
+    throw new TransportError('network', '代理地址无效，请检查系统代理配置');
   }
   const isTlsProxy = parsed.protocol.toLowerCase() === 'https:';
   const mod = isTlsProxy ? loadNodeModule('https') : loadNodeModule('http');

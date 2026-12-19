@@ -74,6 +74,11 @@ export class NoteLayer {
     return this.plugin.settings.notesEnabled === true;
   }
 
+  /** 启动时迁移旧版带书名文件名的便签 sidecar（供 main.onload 调用，幂等）。 */
+  migrateLegacySidecars(): Promise<number> {
+    return this.store.migrateLegacyFiles();
+  }
+
   /* ------------------------------ 对外状态 ------------------------------ */
 
   get currentNotes(): PDFNote[] {
