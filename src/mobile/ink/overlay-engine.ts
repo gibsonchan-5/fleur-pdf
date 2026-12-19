@@ -1558,7 +1558,10 @@ export class InkOverlayEngine {
 		if (e.pointerId !== g.pointerId) return;
 		e.preventDefault();
 		e.stopPropagation();
-		this.penActivityUntil = performance.now() + PEN_TOUCH_REJECTION_MS;
+		// 只有笔活动才刷新「拒掌窗口」；手指滚动不能刷新它 ——
+		// 否则一次指滑 move 就把 penActivityUntil 推后 1200ms，松手后 1.2s 内的
+		// 下一次指滑会在 onPointerDown 的 touch 分支被当成掌压直接拒掉（滑不动）。
+		if (e.pointerType === 'pen') this.penActivityUntil = performance.now() + PEN_TOUCH_REJECTION_MS;
 
 		// moveMode 优先：形状被点中后进入拖拽，工具仍是 pen/shape，但必须走拖拽逻辑
 		if (g.moveMode) {
@@ -1833,6 +1836,10 @@ export class InkOverlayEngine {
 		const g = this.active;
 		if (!g || this.cancelTimer !== null) return;
 		if (e.pointerId !== g.pointerId) return;
+		// 手指滚动不依赖捕获目标：Obsidian 的点击接管 / 页面中挂都可能让捕获转移，
+		// 若在这里 finishGesture，一次指滑刚起步就被收掉（表现为手指滚不动 PDF）。
+		// 滚动位移只来自 document 级 clientX/Y，继续让 pointerup/cancel 正常收尾。
+		if (g.tool.mode === 'scroll') return;
 		this.finishGesture(true);
 	};
 
