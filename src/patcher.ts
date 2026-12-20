@@ -2469,10 +2469,12 @@ export class PDFPatcher {
     if (!popup) return;
     // 先清除上一轮内联修正，回到 CSS 默认位置再计算
     wrapper.removeClass('is-flip-left');
-    popup.style.transform = '';
-    popup.style.maxWidth = '';
-    popup.style.maxHeight = '';
-    popup.style.overflowY = '';
+    popup.setCssStyles({
+      transform: '',
+      maxWidth: '',
+      maxHeight: '',
+      overflowY: '',
+    });
 
     const margin = 8;
     const vw = window.innerWidth;
@@ -2485,7 +2487,7 @@ export class PDFPatcher {
     const maxY = Math.min(vh - margin, (cr?.bottom ?? vh) - margin);
     if (maxX - minX < 80 || maxY - minY < 60) return;
 
-    popup.style.maxWidth = `${Math.max(120, Math.min(280, maxX - minX))}px`;
+    popup.setCssStyles({ maxWidth: `${Math.max(120, Math.min(280, maxX - minX))}px` });
 
     const icon = wrapper.querySelector<HTMLElement>('.fleur-comment-bubble-icon');
     const iconRect = (icon ?? wrapper).getBoundingClientRect();
@@ -2502,8 +2504,10 @@ export class PDFPatcher {
     // 仅在确实高于可见区时才启用滚动（平时保持 overflow:visible，箭头才不会被裁掉）
     const availH = maxY - minY;
     if (r.height > availH) {
-      popup.style.maxHeight = `${Math.max(60, availH)}px`;
-      popup.style.overflowY = 'auto';
+      popup.setCssStyles({
+        maxHeight: `${Math.max(60, availH)}px`,
+        overflowY: 'auto',
+      });
       r = popup.getBoundingClientRect();
     }
     let dx = 0;
@@ -2512,7 +2516,9 @@ export class PDFPatcher {
     if (r.left + dx < minX) dx += minX - (r.left + dx);
     if (r.bottom > maxY) dy -= r.bottom - maxY;
     if (r.top + dy < minY) dy += minY - (r.top + dy);
-    if (dx || dy) popup.style.transform = `translate(${Math.round(dx)}px, ${Math.round(dy)}px)`;
+    if (dx || dy) {
+      popup.setCssStyles({ transform: `translate(${Math.round(dx)}px, ${Math.round(dy)}px)` });
+    }
   }
 
   /**

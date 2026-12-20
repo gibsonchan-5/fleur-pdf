@@ -432,7 +432,7 @@ export class FleurSettingTab extends PluginSettingTab {
         this.plugin.settings.baseUrl,
         this.plugin.settings.model,
       );
-      thinkingSetting.settingEl.style.display = visible ? '' : 'none';
+      thinkingSetting.settingEl.setCssStyles({ display: visible ? '' : 'none' });
     };
     syncThinkingSetting();
 

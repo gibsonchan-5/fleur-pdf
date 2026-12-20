@@ -908,7 +908,7 @@ export class InkOverlayEngine {
 		for (let i = 0; i <= n; i++) {
 			const s = document.createElement('span');
 			s.textContent = String(i);
-			s.style.left = `${i * cm + 3}px`;
+			s.setCssStyles({ left: `${i * cm + 3}px` });
 			scaleEl.appendChild(s);
 		}
 	}
