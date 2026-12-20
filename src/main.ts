@@ -168,22 +168,23 @@ export default class FleurPDFPlugin extends Plugin {
   }
 
   /**
-   * 立即同步当前 PDF 的便签（设置开关与命令共用）：
-   * 打开的书若尚未对齐先 sync，再拉取合并并在有变化时重绘。开关关闭时等价于重新读取。
+   * 立即同步便签（设置开关与命令共用）：
+   * 先把本机所有既有便签的 sidecar 全量回填/合并到 vault 副本（没打开的 PDF 也入库），
+   * 再对便签层当前挂载的 PDF 拉取合并并按变化重绘。不依赖 getActiveFile ——
+   * 设置页激活时它返回 null，开着设置点开关曾导致既有便签一直没写进 vault。
    */
   async syncActivePdfNotes(): Promise<void> {
-    const file = this.app.workspace.getActiveFile();
-    if (!file || file.extension !== 'pdf') {
-      new Notice('当前活动文件不是 PDF');
-      return;
-    }
     if (this.settings.notesEnabled !== true) {
       new Notice('请先在设置中开启 PDF 页面便签');
       return;
     }
-    if (this.noteLayer.currentPdfPath !== file.path) await this.noteLayer.sync();
+    if (this.settings.noteCrossDeviceSync !== true) {
+      new Notice('请先在设置中开启「便签跨设备同步」');
+      return;
+    }
+    const count = await this.noteLayer.syncAllLocalNotes();
     await this.noteLayer.syncNow();
-    new Notice(`便签同步完成：当前 ${this.noteLayer.currentNotes.length} 条便签`, 2500);
+    new Notice(`便签同步完成：已合并 ${count} 本 PDF 的本地便签，当前 ${this.noteLayer.currentNotes.length} 条便签`, 2500);
   }
 
   async onload() {
@@ -506,6 +507,11 @@ export default class FleurPDFPlugin extends Plugin {
     if (this.settings.notesEnabled === true) {
       void this.noteLayer.sync();
       this.noteUI.syncPlacement();
+      // 便签与便签同步都已开启：启动（或刚切换便签总开关）时回填本机全部既有便签，
+      // 不要求逐本打开 PDF 才会在 vault 内生成同步副本。
+      if (this.settings.noteCrossDeviceSync === true) {
+        void this.noteLayer.syncAllLocalNotes();
+      }
     } else {
       this.noteLayer.detachAll();
       this.noteUI.hide();

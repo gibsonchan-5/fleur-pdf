@@ -225,8 +225,8 @@ export class NoteSync {
 
 	/**
 	 * 拉取合并：同步副本 → 本端 store 数据。
-	 * changed 时把合并结果同时写回本地 sidecar 与同步副本；
-	 * 本端有数据而副本缺失时（首次开启 / 新设备）推写副本完成引导。
+	 * changed 时把合并结果写回本地 sidecar；合并结果与副本不一致（副本缺失 / 陈旧 /
+	 * 本端有新便签）时写回同步副本完成引导或修复。
 	 * 返回调用方应采用的（可能已合并的）数据。
 	 */
 	async pullMerge(
@@ -239,11 +239,20 @@ export class NoteSync {
 		const path = this.filePathFor(pdfPath);
 		const remote = await this.readSyncFile(path, pdfPath);
 		const { data, changed } = mergeNotesData(cur, remote);
-		const hasTomb = Object.keys(data.tombstones ?? {}).length > 0;
-		if (changed || (!remote && (data.notes.length > 0 || !!data.exportPath || hasTomb))) {
-			if (changed) await store.save(pdfPath, data);
-			await this.writeSyncFile(path, this.syncPayload(pdfPath, data));
-		}
+		const hasContent =
+			data.notes.length > 0 || !!data.exportPath || Object.keys(data.tombstones ?? {}).length > 0;
+		// 副本侧是否需要更新：缺失时仅在确有内容可写时创建；存在时与合并结果做内容比对。
+		// 注意不能只看 changed —— changed 比较的是「合并结果 vs 本端」，当本端已有新便签
+		// 而副本陈旧（缺这些便签）时合并结果与本端相同（changed=false），但副本仍必须修复。
+		const syncNeedsWrite = remote
+			? notesContentKey({
+					notes: remote.notes,
+					exportPath: remote.exportPath ?? '',
+					tombstones: remote.tombstones,
+				}) !== notesContentKey(data)
+			: hasContent;
+		if (changed) await store.save(pdfPath, data);
+		if (syncNeedsWrite) await this.writeSyncFile(path, this.syncPayload(pdfPath, data));
 		return data;
 	}
 

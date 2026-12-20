@@ -252,6 +252,13 @@ function makeFs() {
 		async mkdir(p) {
 			dirs.add(p);
 		},
+		async list(p) {
+			const prefix = p.endsWith('/') ? p : `${p}/`;
+			const out = [...files.keys()].filter(
+				(f) => f.startsWith(prefix) && !f.slice(prefix.length).includes('/'),
+			);
+			return { files: out };
+		},
 	};
 	return { files, adapter };
 }
@@ -357,6 +364,74 @@ await testAsync('副本脏数据：notes 含坏条目 / tombstones 含非法值 
 	assert.equal(merged.notes[0].updatedAt, 6);
 	assert.equal(merged.tombstones.dead, 7000);
 	assert.equal(Object.prototype.hasOwnProperty.call(merged.tombstones, 'bad'), false);
+});
+
+await testAsync('回填：本地已有便签 + 副本缺失（刚开启同步）→ pullMerge 立即写出同步副本', async () => {
+	const fs = makeFs();
+	const sync = new NoteSync(makeDevice(fs).app, () => true);
+	const store = new NoteStore(makeDevice(fs).app, 'fleur-pdf');
+	const pdf = 'books/existing.pdf';
+	// 模拟升级/开启开关之前就已存在的本地便签
+	await store.save(pdf, {
+		notes: [mkNote('old1', { text: '旧便签一' }), mkNote('old2', { text: '旧便签二' })],
+		exportPath: '',
+		tombstones: {},
+	});
+	const merged = await sync.pullMerge(pdf, store);
+	assert.equal(merged.notes.length, 2);
+	const syncPath = `${NOTE_SYNC_DIR}/${noteSyncFileName(pdf)}`;
+	assert.ok(fs.files.has(syncPath), '既有便签应立即写入 vault 副本');
+	const written = JSON.parse(fs.files.get(syncPath));
+	assert.equal(written.file, pdf);
+	assert.deepEqual(written.notes.map((n) => n.id).sort(), ['old1', 'old2']);
+});
+
+await testAsync('修复陈旧副本：副本存在但缺本地新增便签 → 即使 changed=false 也写回副本', async () => {
+	const fs = makeFs();
+	const sync = new NoteSync(makeDevice(fs).app, () => true);
+	const store = new NoteStore(makeDevice(fs).app, 'fleur-pdf');
+	const pdf = 'books/stale.pdf';
+	const syncPath = `${NOTE_SYNC_DIR}/${noteSyncFileName(pdf)}`;
+	// 远端副本只有 n1（陈旧）；本端已多出 n2
+	fs.files.set(
+		syncPath,
+		JSON.stringify({ version: 1, file: pdf, updatedAt: '', notes: [mkNote('n1')], tombstones: {} }),
+	);
+	await store.save(pdf, {
+		notes: [mkNote('n1'), mkNote('n2', { updatedAt: 2000 })],
+		exportPath: '',
+		tombstones: {},
+	});
+	const merged = await sync.pullMerge(pdf, store);
+	assert.deepEqual(merged.notes.map((n) => n.id).sort(), ['n1', 'n2']);
+	const written = JSON.parse(fs.files.get(syncPath));
+	assert.deepEqual(written.notes.map((n) => n.id).sort(), ['n1', 'n2'], '副本应被修复为包含 n1+n2');
+});
+
+await testAsync('本地无便签且副本缺失 → pullMerge 不创建空同步副本', async () => {
+	const fs = makeFs();
+	const sync = new NoteSync(makeDevice(fs).app, () => true);
+	const store = new NoteStore(makeDevice(fs).app, 'fleur-pdf');
+	await sync.pullMerge('books/empty.pdf', store);
+	assert.equal(fs.files.has(`${NOTE_SYNC_DIR}/${noteSyncFileName('books/empty.pdf')}`), false);
+});
+
+await testAsync('listLocalPdfPaths：列出所有有内容的 sidecar，跳过空壳与坏文件', async () => {
+	const fs = makeFs();
+	const store = new NoteStore(makeDevice(fs).app, 'fleur-pdf');
+	await store.save('books/a.pdf', { notes: [mkNote('a1')], exportPath: '', tombstones: {} });
+	await store.save('books/b.pdf', { notes: [], exportPath: 'FleurPDF/export.md', tombstones: {} });
+	await store.save('books/tomb-only.pdf', { notes: [], exportPath: '', tombstones: { dead: 5000 } });
+	// 空壳与坏文件
+	const dataDir = '.obsidian/plugins/fleur-pdf/data';
+	fs.files.set(`${dataDir}/notes-empty.json`, JSON.stringify({ version: 1, file: 'books/empty.pdf', notes: [], exportPath: '', tombstones: {} }));
+	fs.files.set(`${dataDir}/notes-bad.json`, '{not json');
+	fs.files.set(`${dataDir}/notes-noversion.json`, JSON.stringify({ file: 'books/old.pdf', notes: [mkNote('x')] }));
+	fs.files.set(`${dataDir}/ann-ignored.json`, JSON.stringify({ version: 1, file: 'books/ann.pdf', notes: [mkNote('x')] }));
+	// 旧有损键文件若还在（迁移失败等），也应按其 file 归入回填
+	fs.files.set(`${dataDir}/notes-legacy.json`, JSON.stringify({ version: 1, file: 'books/legacy.pdf', notes: [mkNote('l1')] }));
+	const paths = (await store.listLocalPdfPaths()).sort();
+	assert.deepEqual(paths, ['books/a.pdf', 'books/b.pdf', 'books/legacy.pdf', 'books/tomb-only.pdf']);
 });
 
 console.log(`\n${passed} 个断言组通过${process.exitCode ? '（存在失败）' : ''}`);

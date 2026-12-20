@@ -209,13 +209,42 @@ export class NoteLayer {
     for (const page of Array.from(this.surfaces.keys())) this.renderPage(page);
   }
 
+  /** 正在进行的全量回填（避免设置页切换与启动流程并发重复扫）。 */
+  private backfilling: Promise<number> | null = null;
+
+  /**
+   * 全量回填：把本机所有已有便签的 PDF 与 vault 同步副本做一次 read-merge-write。
+   * 用于开启同步开关（此时设置页处于激活状态，拿不到「当前活动文件」）以及启动修复：
+   * 书没打开也能把既有便签写进 vault，其它设备才能发现。返回处理的 PDF 数。
+   */
+  async syncAllLocalNotes(): Promise<number> {
+    if (!this.enabled || this.plugin.settings.noteCrossDeviceSync !== true) return 0;
+    if (this.backfilling) return this.backfilling;
+    this.backfilling = (async () => {
+      const paths = await this.store.listLocalPdfPaths();
+      let count = 0;
+      for (const pdfPath of paths) {
+        try {
+          await this.plugin.noteSync.pullMerge(pdfPath, this.store);
+          count++;
+        } catch (err) {
+          console.warn('[FleurPDF Notes] 回填同步副本失败:', err);
+        }
+      }
+      return count;
+    })().finally(() => {
+      this.backfilling = null;
+    });
+    return this.backfilling;
+  }
+
   /**
    * 对当前 PDF 立即拉取合并（设置页开启同步 / 手动命令 / 远端副本变更）。
    * 合并结果与当前不同则整页重绘；正在输入便签时延迟到 blur 后的落盘流程。
    */
   async syncNow(): Promise<void> {
     if (!this.enabled) return;
-    if (!this.pdfPath || !this.root) {
+    if (!this.pdfPath) {
       await this.sync();
       return;
     }

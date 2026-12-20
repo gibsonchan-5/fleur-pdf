@@ -234,6 +234,51 @@ export class NoteStore {
   }
 
   /**
+   * 列出本机所有含内容的便签 sidecar 对应的 PDF 路径（开启同步全量回填 / 启动修复用）。
+   * 只认 version=1 且 `file` 非空的 sidecar；坏文件与空壳跳过。按路径去重。
+   */
+  async listLocalPdfPaths(): Promise<string[]> {
+    const adapter = this.app.vault.adapter as unknown as {
+      exists(p: string): Promise<boolean>;
+      list?(p: string): Promise<{ files?: string[] }>;
+      read(p: string): Promise<string>;
+    };
+    if (typeof adapter.list !== 'function') return [];
+    let listed: { files?: string[] };
+    try {
+      if (!(await adapter.exists(this.baseDir))) return [];
+      listed = await adapter.list(this.baseDir);
+    } catch {
+      return [];
+    }
+    const seen = new Set<string>();
+    for (const full of listed.files ?? []) {
+      const base = full.split('/').pop() ?? '';
+      if (!base.startsWith('notes-') || !base.endsWith('.json')) continue;
+      try {
+        const parsed = JSON.parse(await adapter.read(full)) as {
+          version?: unknown;
+          file?: unknown;
+          notes?: unknown;
+          exportPath?: unknown;
+          tombstones?: unknown;
+        } | null;
+        if (!parsed || typeof parsed !== 'object' || parsed.version !== 1) continue;
+        const file = typeof parsed.file === 'string' ? parsed.file : '';
+        if (!file) continue;
+        const hasNotes = sanitizeNotes(parsed.notes).length > 0;
+        const hasTomb = Object.keys(sanitizeTombstoneMap(parsed.tombstones)).length > 0;
+        const hasExport = typeof parsed.exportPath === 'string' && parsed.exportPath.length > 0;
+        if (!hasNotes && !hasTomb && !hasExport) continue;
+        seen.add(file);
+      } catch {
+        /* 单个坏文件跳过 */
+      }
+    }
+    return Array.from(seen);
+  }
+
+  /**
    * 启动时一次性迁移旧版带书名文件名的便签 sidecar（notes-<有损键>.json）。
    * 只处理 notes- 开头且内部 file 合法的旧键文件；新哈希键、无归属或目标已存在跳过。
    */
