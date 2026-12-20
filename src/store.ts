@@ -154,11 +154,30 @@ export class AnnotationStore {
   }
 
   async removeAnnotation(pdfPath: string, annotationId: string): Promise<void> {
-    const data = await this.load(pdfPath);
-    data.annotations = data.annotations.filter(a => a.id !== annotationId);
+    await this.deleteAnnotations(pdfPath, [annotationId]);
+  }
+
+  /**
+   * 在内存中的 data 上写入删除墓碑。
+   * 必须与「从 annotations 移除条目」放在同一次 save 里：store.save 会立即触发
+   * 跨设备同步推写（pushSyncFile），若推写时本地数据没有墓碑，merge 会把
+   * 「本地没有该条目」当作非删除，而用旧同步副本把它复活 —— 表现为侧边栏删不掉。
+   */
+  markAnnotationsDeleted(data: PDFAnnotationData, annotationIds: string[], at = Date.now()): void {
+    const ids = annotationIds.filter(Boolean);
+    if (ids.length === 0) return;
     if (!data.tombstones) data.tombstones = {};
-    data.tombstones[annotationId] = Date.now();
+    for (const id of ids) data.tombstones[id] = at;
+  }
+
+  /** 原子删除标注：移除条目 + 写入持久墓碑，一次 save 落盘并同步。 */
+  async deleteAnnotations(pdfPath: string, annotationIds: string[]): Promise<PDFAnnotationData> {
+    const ids = annotationIds.filter(Boolean);
+    const data = await this.load(pdfPath);
+    this.markAnnotationsDeleted(data, ids);
+    data.annotations = data.annotations.filter(a => !ids.includes(a.id));
     await this.save(data);
+    return data;
   }
 
   // AI 缓存相关方法

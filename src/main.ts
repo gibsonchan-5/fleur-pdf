@@ -4,7 +4,7 @@ import { SidebarView, VIEW_TYPE_SIDEBAR } from './sidebar';
 import { PDFPatcher } from './patcher';
 import { AnnotationStore } from './store';
 import { PdfSearchService } from './search';
-import { FleurSettings, DEFAULT_SETTINGS, FleurSettingTab } from './settings';
+import { FleurSettings, DEFAULT_SETTINGS, DEFAULT_HIGHLIGHT_OPACITY, FleurSettingTab } from './settings';
 import { withAlpha } from './color-utils';
 import {
   SECRET_FIELDS,
@@ -283,11 +283,23 @@ export default class FleurPDFPlugin extends Plugin {
 
     this.addSettingTab(new FleurSettingTab(this.app, this));
 
-    // 监听文件切换，刷新侧边栏
+    // 监听文件切换，刷新侧边栏：显式传入事件携带的 PDF 路径，
+    // 不在 refresh 内部临时取 getActiveFile（快速切换/焦点在侧栏时会取到旧书）
     this.registerEvent(
       this.app.workspace.on('file-open', (file) => {
         if (file?.extension === 'pdf') {
-          void this.getSidebar()?.refresh();
+          void this.getSidebar()?.refresh(file.path);
+        }
+      })
+    );
+
+    // 切换已打开的标签页 / 分屏窗格时，active-leaf-change 也需同步侧栏
+    // （同一文件分屏切换时 file-open 不会再触发；refreshSeq 保证与 file-open 重复触发不互相覆盖）
+    this.registerEvent(
+      this.app.workspace.on('active-leaf-change', (leaf) => {
+        const file = (leaf?.view as any)?.file;
+        if (file?.extension === 'pdf') {
+          void this.getSidebar()?.refresh(file.path);
         }
       })
     );
@@ -297,20 +309,32 @@ export default class FleurPDFPlugin extends Plugin {
     // 对 json 文件的事件受「检测所有文件扩展名」等设置影响，可能不触发 —— 那也没
     // 关系，打开 PDF（restore 拉合并）与手动命令是确定性兜底，这条只是更快。 ──
     let annSyncWatchTimer: number | null = null;
+    const pendingAnnSyncPaths = new Set<string>();
     const annSyncWatch = (f: { path?: string } | null) => {
       const p = f?.path;
       if (typeof p !== 'string' || !this.annSync.isSyncFile(p)) return;
+      // 多 PDF 并存时各自同步副本可能先后变更：按路径排队，不能用单个计时器互相覆盖
+      pendingAnnSyncPaths.add(p);
       if (annSyncWatchTimer) window.clearTimeout(annSyncWatchTimer);
       annSyncWatchTimer = window.setTimeout(() => {
         annSyncWatchTimer = null;
+        const batch = Array.from(pendingAnnSyncPaths);
+        pendingAnnSyncPaths.clear();
         void (async () => {
-          const pdfPath = await this.annSync.pdfPathOfSyncFile(p);
-          if (!pdfPath) return;
-          const local = await this.store.load(pdfPath);
-          await this.annSync.pullMerge(pdfPath, this.store, local);
-          this.patcher.resyncPdf(pdfPath);
-          void this.getSidebar()?.refresh(pdfPath);
-          console.debug('[FleurPDF ann-sync] 同步副本变更，已合并并重绘');
+          for (const syncPath of batch) {
+            const pdfPath = await this.annSync.pdfPathOfSyncFile(syncPath);
+            if (!pdfPath) continue;
+            const local = await this.store.load(pdfPath);
+            await this.annSync.pullMerge(pdfPath, this.store, local);
+            // 只有「当前正在使用的 PDF」才动 DOM 与侧栏；后台书的同步副本变更
+            // 若在这里 resync/refresh，会把 currentPagePath 和侧栏抢占到另一本书
+            if (this.patcher.isCurrentPdfPath(pdfPath)) {
+              this.patcher.resyncPdf(pdfPath);
+              // 侧栏当前若展示的是别的书，也不要用后台书覆盖
+              if (this.getSidebar()) void this.getSidebar()!.refresh(pdfPath);
+              console.debug('[FleurPDF ann-sync] 当前 PDF 同步副本变更，已合并并重绘');
+            }
+          }
         })().catch(() => console.warn('[FleurPDF ann-sync] 副本事件合并失败（不影响本地批注）'));
       }, 800);
     };
@@ -495,6 +519,24 @@ export default class FleurPDFPlugin extends Plugin {
     if ((this.settings.promptPreset as string) === 'custom') {
       this.settings.promptPreset = 'custom-1';
     }
+    let settingsChanged = false;
+    // 1.9.8：高亮透明度默认 100% → 50%。旧版已把当时的默认值 100 写进 data.json，
+    // 只改 DEFAULT_SETTINGS 对老用户不生效；按设置结构版本一次性迁移，
+    // 迁移后用户再手动调回 100 不会被覆盖。
+    if (Number(this.settings.settingsRevision ?? 0) < 1) {
+      if (this.settings.highlightOpacity === undefined || this.settings.highlightOpacity === null) {
+        this.settings.highlightOpacity = DEFAULT_SETTINGS.highlightOpacity;
+      } else if (Number(this.settings.highlightOpacity) === 100) {
+        this.settings.highlightOpacity = DEFAULT_HIGHLIGHT_OPACITY;
+      }
+      this.settings.settingsRevision = 1;
+      settingsChanged = true;
+    }
+    // 1.9.8：DeepSeek 旧默认模型 deepseek-chat 改为 deepseek-flash。
+    if (this.settings.aiProvider === 'deepseek' && (!this.settings.model || this.settings.model.trim() === 'deepseek-chat')) {
+      this.settings.model = 'deepseek-flash';
+      settingsChanged = true;
+    }
 
     // API Key 存入系统钥匙串；磁盘上若还留有明文，在这里迁走并清掉。
     // 用户切到 data.json 模式时则反其道行之：文件即真相，不写钥匙串。
@@ -533,6 +575,7 @@ export default class FleurPDFPlugin extends Plugin {
         new Notice('FleurPDF：当前 Obsidian 不支持系统钥匙串，API Key 将以明文保存在 data.json', 8000);
       }
     }
+    if (settingsChanged) await this.saveSettings();
   }
 
   async saveSettings() {

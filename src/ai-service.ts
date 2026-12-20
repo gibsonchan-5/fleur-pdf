@@ -29,6 +29,7 @@ import {
   isNodeTransportAvailable,
   nodeChatStream,
   resolveChatEndpoint,
+  supportsDeepSeekThinking,
 } from './ai-transport';
 
 /** 失败耗时超过此值判定为真网络故障，不再换通道重试（避免国内用户多等一轮）。 */
@@ -116,7 +117,14 @@ export class AIService {
     } catch {
       /* 无效 URL 交由后续通道如实报错 */
     }
-    const payload = JSON.stringify({ model, messages, stream: true, temperature });
+    // DeepSeek 思考模式：deepseek-flash 等模型服务端默认开启思考，这里按用户设置
+    // 显式发 thinking.type（默认 disabled），保证「思考模式」开关真实控制行为。
+    const requestBody: Record<string, unknown> = { model, messages, stream: true, temperature };
+    const thinkingProvider = vision && s.visionBaseUrl ? '' : s.aiProvider;
+    if (supportsDeepSeekThinking(thinkingProvider, baseUrl, model)) {
+      requestBody.thinking = { type: s.deepseekThinking === true ? 'enabled' : 'disabled' };
+    }
+    const payload = JSON.stringify(requestBody);
 
     let emitted = false;
     const emit = (text: string) => {

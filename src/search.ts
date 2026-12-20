@@ -36,17 +36,20 @@ export class PdfSearchService {
     this.extractToken++;
   }
 
-  /** 解析当前打开 PDF 视图底层的 pdf.js 文档代理 */
+  /** 解析指定 PDF 文件视图底层的 pdf.js 文档代理 */
   private async getDocument(filePath: string): Promise<any | null> {
     const activeFile = this.app.workspace.getActiveFile();
     const leaves = this.app.workspace.getLeavesOfType('pdf');
-    // 活动文件对应的 leaf 优先
-    const sorted = [...leaves].sort((a, b) => {
-      const am = (a.view as any)?.file?.path === activeFile?.path ? 0 : 1;
-      const bm = (b.view as any)?.file?.path === activeFile?.path ? 0 : 1;
-      return am - bm;
-    });
-    for (const leaf of sorted) {
+    // 只取属于目标 filePath 的 leaf（多 PDF 并存时不能拿活动书或第一本书的文档，
+    // 否则侧栏检索会返回另一本书的内容）；同路径多分屏时活动窗格优先
+    const candidates = leaves
+      .filter((leaf) => (leaf.view as any)?.file?.path === filePath)
+      .sort((a, b) => {
+        const am = (a.view as any)?.file?.path === activeFile?.path ? 0 : 1;
+        const bm = (b.view as any)?.file?.path === activeFile?.path ? 0 : 1;
+        return am - bm;
+      });
+    for (const leaf of candidates) {
       const view = leaf.view as any;
       // 多候选兼容：Obsidian 内部结构随版本演进，逐个尝试。
       // 现行版是三层懒加载：view.viewer（壳）→ .child（控制器）→ .pdfViewer（App）→ .pdfViewer（真 pdf.js），

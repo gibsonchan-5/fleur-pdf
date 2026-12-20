@@ -1008,8 +1008,12 @@ body.fleur-pdf-hide-bubbles .fleur-comment-bubble {
   position: absolute;
   left: 18px;
   top: -8px;
+  box-sizing: border-box;
+  /* 随内容宽度展开（上限 280px / 视口内），不再被困在 min-width 140px 的窄条里。
+     不设 overflow：右缘翻转时箭头(.tail)在弹卡外侧，overflow 非 visible 会把它裁掉 */
+  width: max-content;
   min-width: 140px;
-  max-width: 280px;
+  max-width: min(280px, calc(100vw - 24px));
   background: var(--background-secondary);
   border: 1px solid var(--background-modifier-border);
   color: var(--text-muted);
@@ -1021,6 +1025,12 @@ body.fleur-pdf-hide-bubbles .fleur-comment-bubble {
   word-break: break-word;
   display: none;
   z-index: 50;
+}
+
+/* 靠近右缘时翻到图标左侧（位置由 patcher.positionBubblePopup 判定），箭头同步调到右侧 */
+.fleur-comment-bubble.is-flip-left .fleur-comment-bubble-popup {
+  left: auto;
+  right: 18px;
 }
 
 /* 浮动占位：宽度=操作钮组实际占位（2×20px + gap + 右偏移），高度=一行文字。
@@ -1052,8 +1062,12 @@ body.fleur-pdf-hide-bubbles .fleur-comment-bubble {
   text-decoration: underline;
 }
 
-.fleur-comment-bubble:hover .fleur-comment-bubble-popup {
-  display: block;
+/* 桌面端 hover 展开；触摸屏没有 hover，移动端由 .is-open 驱动，
+   若这条规则也命中触摸屏，点外部收起后遗留的 sticky :hover 会让弹卡关不掉 */
+@media (hover: hover) {
+  .fleur-comment-bubble:hover .fleur-comment-bubble-popup {
+    display: block;
+  }
 }
 
 /* 点按开合（is-open 由 patcher toggleBubbleOpen 维护）：
@@ -1083,8 +1097,10 @@ body.fleur-pdf-native-mobile .fleur-comment-bubble.is-open .fleur-comment-bubble
   opacity: 1;
 }
 
-.fleur-comment-bubble-action {
-  display: flex;
+/* 选择器带 popup + button，压过 Obsidian 核心 button:not(.clickable-icon) 的
+   背景/阴影/颜色（否则按钮外观被主题接管，图标与底色对比度不稳定） */
+.fleur-comment-bubble-popup button.fleur-comment-bubble-action {
+  display: inline-flex;
   align-items: center;
   justify-content: center;
   width: 20px;
@@ -1098,17 +1114,26 @@ body.fleur-pdf-native-mobile .fleur-comment-bubble.is-open .fleur-comment-bubble
   cursor: pointer;
 }
 
-.fleur-comment-bubble-action:hover {
+.fleur-comment-bubble-popup button.fleur-comment-bubble-action:hover {
+  background: var(--background-modifier-hover);
   color: var(--text-normal);
 }
 
-.fleur-comment-bubble-action.is-danger:hover {
+.fleur-comment-bubble-popup button.fleur-comment-bubble-action.is-danger:hover {
   color: var(--text-error);
 }
 
-.fleur-comment-bubble-action svg {
+.fleur-comment-bubble-popup button.fleur-comment-bubble-action svg {
+  display: block;
   width: 13px;
   height: 13px;
+  flex: 0 0 auto;
+  color: currentColor;
+}
+
+/* 按钮文字标签仅移动端显示（桌面 20px 小钮保持纯图标） */
+.fleur-comment-bubble-action-label {
+  display: none;
 }
 
 .fleur-comment-bubble-tail {
@@ -1120,6 +1145,13 @@ body.fleur-pdf-native-mobile .fleur-comment-bubble.is-open .fleur-comment-bubble
   border-top: 6px solid transparent;
   border-bottom: 6px solid transparent;
   border-right: 7px solid var(--background-secondary);
+}
+
+.fleur-comment-bubble.is-flip-left .fleur-comment-bubble-tail {
+  left: auto;
+  right: -6px;
+  border-right: none;
+  border-left: 7px solid var(--background-secondary);
 }
 
 /* ── Utility classes ── */
@@ -2170,20 +2202,78 @@ body.fleur-pdf-native-mobile .fleur-context-sep {
   margin: 0 2px;
 }
 
-/* 批注气泡操作按钮：真机触摸目标放大到 26px（20px 点不准） */
-body.fleur-pdf-native-mobile .fleur-comment-bubble-action {
-  width: 26px;
-  height: 26px;
+/* 真机移动端批注弹卡：
+   1) 编辑/删除按钮改为弹卡底部独立一行（带文字标签），不再绝对定位压在批注正文上；
+   2) 首行浮动占位块随之取消，正文可以占满整行；
+   3) 触控目标保持 30px，图标显式给尺寸/颜色，避免被核心 button 规则或主题吃掉。
+   修复前弹卡只有 140px 宽、右上角两枚按钮压住首行右侧，长批注折叠后正文与按钮重叠、
+   贴近右缘时整块被 .pdf-container{overflow:hidden} / 视口裁掉。 */
+body.fleur-pdf-native-mobile .fleur-comment-bubble.is-open .fleur-comment-bubble-popup {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 10px 12px 8px;
+  font-size: 13px;
+  line-height: 1.55;
+  border-radius: 10px;
 }
 
-body.fleur-pdf-native-mobile .fleur-comment-bubble-action svg {
-  width: 14px;
-  height: 14px;
+/* 图标本体 14px 在触摸屏太难点中：用内边距把命中区扩到 28px，负外边距抵消视觉位移 */
+body.fleur-pdf-native-mobile .fleur-comment-bubble-icon {
+  box-sizing: content-box;
+  padding: 7px;
+  margin: -7px;
 }
 
-/* 真机按钮放大后浮动占位同步加宽，首行不压图标 */
 body.fleur-pdf-native-mobile .fleur-comment-bubble-spacer {
-  width: 60px;
+  display: none;
+}
+
+body.fleur-pdf-native-mobile .fleur-comment-bubble-popup .fleur-comment-toggle {
+  align-self: flex-end;
+  margin-top: -2px;
+  padding: 2px 0;
+  font-size: 12px;
+}
+
+body.fleur-pdf-native-mobile .fleur-comment-bubble-actions {
+  position: static;
+  top: auto;
+  right: auto;
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 2px;
+  padding-top: 6px;
+  border-top: 1px solid var(--background-modifier-border);
+  opacity: 1;
+}
+
+body.fleur-pdf-native-mobile .fleur-comment-bubble-popup button.fleur-comment-bubble-action {
+  width: auto;
+  height: 30px;
+  min-width: 30px;
+  padding: 0 10px;
+  gap: 4px;
+  border: 1px solid var(--background-modifier-border);
+  border-radius: 7px;
+  background: var(--background-primary);
+  box-shadow: none;
+  color: var(--text-muted);
+  font-size: 12px;
+  line-height: 1;
+}
+
+body.fleur-pdf-native-mobile .fleur-comment-bubble-popup button.fleur-comment-bubble-action svg {
+  width: 15px;
+  height: 15px;
+  display: block;
+  flex: 0 0 auto;
+  color: currentColor;
+}
+
+body.fleur-pdf-native-mobile .fleur-comment-bubble-action-label {
+  display: inline;
 }
 
 /* ══════════ 侧边栏批注卡片：触摸设备上的操作按钮 ══════════

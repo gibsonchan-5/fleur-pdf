@@ -57,6 +57,12 @@ function pickReadableFg(bg: string): string {
 
 export class SidebarView extends ItemView {
   private data: PDFAnnotationData | null = null;
+  /** 当前侧栏展示的是哪本 PDF（所有操作都以它为准，不再临时取 activity file） */
+  private currentPath: string | null = null;
+  /** 最新一次 refresh 请求的目标路径（即使数据还在异步加载中；用于动作完成后回到当前目标书） */
+  private latestRequestedPath: string | null = null;
+  /** 刷新代际：多 PDF 快速切换时，只允许最后一次 refresh 落地，旧请求晚到不得覆盖新书 */
+  private refreshSeq = 0;
   /** 当前正在内联编辑的标注 id */
   private editingId: string | null = null;
 
@@ -91,40 +97,94 @@ export class SidebarView extends ItemView {
     await this.refresh();
   }
 
+  /** 侧栏当前绑定的 PDF 路径（空态为 null） */
+  private getDisplayedPath(): string | null {
+    return this.currentPath ?? this.data?.fileId ?? null;
+  }
+
+  /** 侧栏当前绑定的 PDF 文件（不依赖 focus / 活动叶子，多分屏与侧栏聚焦时都准确） */
+  private getDisplayedFile(): TFile | null {
+    const path = this.getDisplayedPath();
+    if (!path) return null;
+    const file = this.app.vault.getAbstractFileByPath(path);
+    return file instanceof TFile && file.extension === 'pdf' ? file : null;
+  }
+
   async refresh(targetPath?: string | null) {
+    const seq = ++this.refreshSeq;
     // 保存当前滚动位置（contentEl 或 .view-content 是 Obsidian 的滚动容器）
     const scrollEl = (this.contentEl?.closest('.view-content') ?? this.contentEl) as HTMLElement | null;
     const scrollTop = scrollEl?.scrollTop ?? 0;
 
-    // 优先使用传入的路径（右键菜单操作时 PDF 视图可能失去焦点）
-    let file = targetPath
-      ? this.app.vault.getAbstractFileByPath(targetPath)
-      : this.app.workspace.getActiveFile();
-    // getAbstractFileByPath 返回 TAbstractFile，需确认是 TFile
-    if (file && file instanceof TFile && file.extension !== 'pdf') {
-      // 如果不是 PDF，回退到 getActiveFile
-      file = this.app.workspace.getActiveFile();
+    // 目标路径解析：
+    //   · 事件传入的路径（file-open / active-leaf-change / 操作完成回调）优先；
+    //   · 未传时优先保持当前展示的 PDF（侧栏内操作不应被「焦点离开后活动文件为空/切换」带偏）；
+    //   · 首次打开才回退到当前活动 PDF。
+    const explicit = typeof targetPath === 'string' && targetPath.length > 0 ? targetPath : null;
+    let file: TFile | null = null;
+    if (explicit) {
+      const f = this.app.vault.getAbstractFileByPath(explicit);
+      if (f instanceof TFile && f.extension === 'pdf') file = f;
+    } else {
+      const f = this.getDisplayedFile();
+      if (f) file = f;
+      if (!file) {
+        const active = this.app.workspace.getActiveFile();
+        if (active instanceof TFile && active.extension === 'pdf') file = active;
+      }
     }
-    if (!file || !(file instanceof TFile) || file.extension !== 'pdf') {
-      this.renderEmpty();
+    if (!file) {
+      if (seq === this.refreshSeq) {
+        this.currentPath = null;
+        this.latestRequestedPath = null;
+        this.data = null;
+        this.editingId = null;
+        this.searchQuery = '';
+        this.searchResults = null;
+        this.searchFilePath = null;
+        this.searchSeq++;
+        this.plugin.search.clearCache();
+        this.renderEmpty();
+      }
       return;
     }
+    this.latestRequestedPath = file.path;
 
-    // 文件切换：检索状态与缓存一并作废（缓存被新文件的提取覆盖，这里只中断进行中的提取）
+    // 切换文件：检索状态与缓存一并作废（缓存被新文件的提取覆盖，这里同时中断进行中的提取）
     if (this.searchFilePath && file.path !== this.searchFilePath) {
       this.searchQuery = '';
       this.searchResults = null;
       this.searchFilePath = null;
+      this.searchSeq++;
+      this.plugin.search.clearCache();
+    } else if (this.currentPath && file.path !== this.currentPath) {
+      this.searchQuery = '';
+      this.searchResults = null;
+      this.searchFilePath = null;
+      this.searchSeq++;
       this.plugin.search.clearCache();
     }
 
     // 跨设备同步：侧栏刷新前先拉合并（开关关闭时内部原样返回）——
     // 副本刚被同步软件拉回来、PDF 视图未聚焦时，这是侧栏跟上进度的通道
-    this.data = await this.plugin.annSync.pullMerge(file.path, this.plugin.store);
+    let merged: PDFAnnotationData;
+    try {
+      merged = await this.plugin.annSync.pullMerge(file.path, this.plugin.store);
+    } catch {
+      merged = await this.plugin.store.load(file.path);
+    }
+    // 异步期间用户已切到另一本 PDF（或本文件被关闭）：这次结果作废，
+    // 否则旧书晚到的 pullMerge 会把新书的列表覆盖掉（多 PDF 切换错书）
+    if (seq !== this.refreshSeq) return;
+
+    if (this.currentPath !== file.path) this.editingId = null;
+    this.currentPath = file.path;
+    this.data = merged;
     this.render();
 
-    // 恢复滚动位置（新 DOM 渲染后）
+    // 恢复滚动位置（新 DOM 渲染后）；期间若又切了文件则不再动滚动
     window.requestAnimationFrame(() => {
+      if (seq !== this.refreshSeq) return;
       const newScrollEl = (this.contentEl?.closest('.view-content') ?? this.contentEl) as HTMLElement | null;
       if (newScrollEl) {
         newScrollEl.scrollTop = scrollTop;
@@ -367,13 +427,14 @@ export class SidebarView extends ItemView {
       if (e < r.context.length) ctx.createSpan({ text: r.context.slice(e) });
 
       item.addEventListener('click', () => {
-        this.plugin.patcher.revealText(r.pageNum, this.searchQuery.trim(), r.occurrence);
+        this.plugin.patcher.revealText(r.pageNum, this.searchQuery.trim(), r.occurrence, this.getDisplayedPath());
       });
     }
   }
 
   private async runSearch() {
-    const file = this.app.workspace.getActiveFile();
+    // 检索绑定侧栏当前展示的 PDF（而不是活动叶子），多 PDF 分屏 / 侧栏聚焦时不会搜错书
+    const file = this.getDisplayedFile();
     const kw = this.searchQuery.trim();
     if (!file || file.extension !== 'pdf' || !kw) return;
 
@@ -490,7 +551,7 @@ export class SidebarView extends ItemView {
     ]);
     locateBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      void this.plugin.patcher.revealAnnotation(ann);
+      void this.plugin.patcher.revealAnnotation(ann, this.getDisplayedPath());
     });
 
     // AI 生成批注按钮
@@ -521,7 +582,7 @@ export class SidebarView extends ItemView {
     ]);
     delBtn.addEventListener('click', (e) => {
       e.stopPropagation();
-      void this.deleteAnnotation(ann);
+      void this.deleteAnnotation(ann, this.getDisplayedPath());
     });
 
     // 批注区：有内容时显示文本 + 编辑入口；编辑时变为 textarea
@@ -648,7 +709,7 @@ export class SidebarView extends ItemView {
       const val = textarea.value.trim();
       if (!val) { new Notice('批注不能为空'); return; }
 
-      const file = this.app.workspace.getActiveFile();
+      const file = this.getDisplayedFile();
       if (!file) return;
       const data = await this.plugin.store.load(file.path);
       const target = data.annotations.find(a => a.id === ann.id);
@@ -656,9 +717,9 @@ export class SidebarView extends ItemView {
         target.comment = val;
         await this.plugin.store.save(data);
 
-        // 同步气泡
+        // 同步气泡（按当前展示的 PDF 路径定位锚点，多分屏时不会跑到另一窗格）
         this.plugin.patcher?.removeCommentBubble(ann.id);
-        const anchor = document.querySelector(`[data-ann-id="${ann.id}"]`) as HTMLElement;
+        const anchor = this.plugin.patcher?.findAnnotationAnchor(ann.id, file.path) ?? null;
         const pageEl = anchor?.closest('.page') as HTMLElement;
         if (anchor && pageEl) {
           this.plugin.patcher?.addCommentBubbleFromSidebar(val, anchor, pageEl, ann.id);
@@ -666,7 +727,7 @@ export class SidebarView extends ItemView {
       }
 
       new Notice('已保存');
-      await this.refresh();
+      await this.refresh(this.latestRequestedPath ?? this.getDisplayedPath());
     })(); });
 
     textarea.addEventListener('keydown', (e) => {
@@ -685,7 +746,7 @@ export class SidebarView extends ItemView {
 
   /** 删除批注（保留高亮/划线，仅删除 comment 字段） */
   private async clearComment(ann: Annotation) {
-    const file = this.app.workspace.getActiveFile();
+    const file = this.getDisplayedFile();
     if (!file) return;
     const data = await this.plugin.store.load(file.path);
     const target = data.annotations.find(a => a.id === ann.id);
@@ -695,7 +756,7 @@ export class SidebarView extends ItemView {
       this.plugin.patcher?.removeCommentBubble(ann.id);
     }
     new Notice('已删除批注', 2000);
-    await this.refresh();
+    await this.refresh(this.latestRequestedPath ?? this.getDisplayedPath());
   }
 
   // ── 内联编辑器（HiNote 风格，不弹 Modal） ──
@@ -734,7 +795,7 @@ export class SidebarView extends ItemView {
       clearBtn.addClass('fleur-sidebar-inline-btn');
       clearBtn.addClass('clear');
       clearBtn.addEventListener('click', () => { void (async () => {
-        const file = this.app.workspace.getActiveFile();
+        const file = this.getDisplayedFile();
         if (!file) return;
         const data = await this.plugin.store.load(file.path);
         const target = data.annotations.find(a => a.id === ann.id);
@@ -747,7 +808,7 @@ export class SidebarView extends ItemView {
         editorContainer.empty();
         this.editingId = null;
         new Notice('已清除批注', 2000);
-        await this.refresh();
+        await this.refresh(this.latestRequestedPath ?? this.getDisplayedPath());
       })(); });
     }
 
@@ -758,7 +819,7 @@ export class SidebarView extends ItemView {
       const val = textarea.value.trim();
       if (!val) { new Notice('批注不能为空'); return; }
 
-      const file = this.app.workspace.getActiveFile();
+      const file = this.getDisplayedFile();
       if (!file) return;
       const data = await this.plugin.store.load(file.path);
       const target = data.annotations.find(a => a.id === ann.id);
@@ -766,9 +827,9 @@ export class SidebarView extends ItemView {
         target.comment = val;
         await this.plugin.store.save(data);
 
-        // 同步气泡
+        // 同步气泡（按当前展示的 PDF 路径定位锚点）
         this.plugin.patcher?.removeCommentBubble(ann.id);
-        const anchor = document.querySelector(`[data-ann-id="${ann.id}"]`) as HTMLElement;
+        const anchor = this.plugin.patcher?.findAnnotationAnchor(ann.id, file.path) ?? null;
         const pageEl = anchor?.closest('.page') as HTMLElement;
         if (anchor && pageEl) {
           this.plugin.patcher?.addCommentBubbleFromSidebar(val, anchor, pageEl, ann.id);
@@ -779,7 +840,7 @@ export class SidebarView extends ItemView {
       editorContainer.empty();
       this.editingId = null;
       new Notice('已保存');
-      await this.refresh();
+      await this.refresh(this.latestRequestedPath ?? this.getDisplayedPath());
     })(); });
 
     textarea.addEventListener('keydown', (e) => {
@@ -800,8 +861,9 @@ export class SidebarView extends ItemView {
   // ── AI 生成批注 ──
 
   private async generateAIComment(ann: Annotation) {
-    const file = this.app.workspace.getActiveFile();
+    const file = this.getDisplayedFile();
     if (!file) return;
+    const filePath = file.path;
 
     // 检查 API Key 是否配置
     if (!this.plugin.settings.apiKey) {
@@ -875,7 +937,7 @@ export class SidebarView extends ItemView {
         }
 
         // 保存到标注数据
-        const data = await this.plugin.store.load(file.path);
+        const data = await this.plugin.store.load(filePath);
         const target = data.annotations.find(a => a.id === ann.id);
         if (target) {
           target.comment = comment;
@@ -884,7 +946,7 @@ export class SidebarView extends ItemView {
 
           // 同步气泡
           this.plugin.patcher?.removeCommentBubble(ann.id);
-          const anchor = document.querySelector(`[data-ann-id="${ann.id}"]`) as HTMLElement;
+          const anchor = this.plugin.patcher?.findAnnotationAnchor(ann.id, filePath) ?? null;
           const pageEl = anchor?.closest('.page') as HTMLElement;
           if (anchor && pageEl) {
             this.plugin.patcher?.addCommentBubbleFromSidebar(comment, anchor, pageEl, ann.id);
@@ -892,7 +954,8 @@ export class SidebarView extends ItemView {
         }
 
         new Notice('AI 批注已生成');
-        await this.refresh();
+        // 生成期间若已切到别的 PDF：不要用旧书结果把侧栏切回去
+        if (this.currentPath === filePath && this.latestRequestedPath === filePath) await this.refresh(filePath);
       },
       (error) => {
         new Notice(`AI 生成失败：${error}`);
@@ -908,31 +971,36 @@ export class SidebarView extends ItemView {
 
   // ── 删除 ─
 
-  private async deleteAnnotation(ann: Annotation) {
-    const file = this.app.workspace.getActiveFile();
-    if (!file) return;
+  private async deleteAnnotation(ann: Annotation, filePath?: string | null) {
+    // 删除必须落在侧栏当前展示的那本书上（按路径解析，不依赖活动叶子）
+    const path = filePath ?? this.getDisplayedPath();
+    if (!path) return;
     // 先使在途/排队的恢复失效（同步执行，抢在任何 await 之前），
     // 防止删除期间正在等待 textLayer 的恢复流程把已删标注画回原文
     this.plugin.patcher?.invalidateRestoreState();
-    const data = await this.plugin.store.load(file.path);
+    const data = await this.plugin.store.load(path);
     data.annotations = data.annotations.filter(a => a.id !== ann.id);
+    // 删除与墓碑必须在同一次 save 落盘：save 会同步触发 pushSyncFile，
+    // 缺墓碑时旧同步副本会把已删标注合并回来（侧边栏删不掉 / 原文划线已消失但列表还在）
+    this.plugin.store.markAnnotationsDeleted(data, [ann.id]);
     await this.plugin.store.save(data);
-    // 保存成功后记墓碑：此后 restore 一旦再见到该 id（在途写入回写/同步拉回），跳过并自愈
-    this.plugin.patcher?.recordDeletedAnnIds([ann.id], file.path);
+    // 持久墓碑已随 save 落盘；这里只补会话内存墓碑（拦住排队中的恢复）
+    this.plugin.patcher?.recordDeletedAnnIds([ann.id]);
     this.clearAnnotationStyles(ann);
     this.plugin.patcher?.removeCommentBubble(ann.id);
-    // 兜底清扫：该页上不属于任何剩余标注的气泡一并移除
-    this.plugin.patcher?.sweepBubblesForPage(ann.page, new Set(data.annotations.map(a => a.id)));
+    // 兜底清扫：该页上不属于任何剩余标注的气泡一并移除（限定这本书自己的容器）
+    this.plugin.patcher?.sweepBubblesForPage(ann.page, new Set(data.annotations.map(a => a.id)), path);
     // 全文档再扫一遍：锚点页 ≠ 标注页的漏网气泡也清掉
     this.plugin.patcher?.sweepOrphanBubbles(new Set(data.annotations.map(a => a.id)));
     new Notice('已删除', 2000);
-    await this.refresh();
+    // 删除期间若已切到别的 PDF：刷新当前展示的那本，不把侧栏切回旧书
+    await this.refresh(this.latestRequestedPath ?? this.getDisplayedPath() ?? path);
   }
 
   // ── 导出所有批注为笔记 ──
 
   private async exportAllNotes() {
-    const file = this.app.workspace.getActiveFile();
+    const file = this.getDisplayedFile();
     if (!file) {
       new Notice('请先打开一个 PDF 文件');
       return;

@@ -2,10 +2,13 @@ import { App, PluginSettingTab, Setting, DropdownComponent, Notice, requestUrl }
 import type FleurPDFPlugin from './main';
 import { PROMPT_PRESETS, getPromptPreset, getPresetPreview, isCustomPresetKey, ANNOTATION_DEFAULT_BASE_LIMIT } from './ai-prompts';
 import type { PromptPresetKey } from './ai-prompts';
-import { resolveChatEndpoint } from './ai-transport';
+import { resolveChatEndpoint, supportsDeepSeekThinking } from './ai-transport';
 import { getFleurDictBridge } from './dict-bridge';
 import { WordbookManagerModal } from './wordbook-manager-modal';
 import { isMobileUI } from './platform';
+
+/** 高亮不透明度默认值（%）。旧版默认 100% 会盖住正文，1.9.8 起默认 50%。 */
+export const DEFAULT_HIGHLIGHT_OPACITY = 50;
 
 /** 独立生词本词条（dictSyncWordbook = false 时写入 settings.wordbook；与 fleur-epub 同构） */
 export interface WordbookItem {
@@ -27,6 +30,14 @@ export interface FleurSettings {
   secretStorageMode: 'system' | 'vault';
   baseUrl: string;
   model: string;
+  /**
+   * DeepSeek 思考模式（默认关）。仅对支持思考模式的 DeepSeek 模型生效
+   * （如 deepseek-flash）。关闭时请求体显式带 thinking.type=disabled ——
+   * DeepSeek 服务端默认开启思考，不显式关闭会先输出推理过程、响应变慢。
+   */
+  deepseekThinking: boolean;
+  /** 内部：设置结构版本，用于一次性默认值迁移（不暴露到设置界面）。 */
+  settingsRevision?: number;
   temperature: number; // AI 温度参数
   promptPreset: PromptPresetKey; // AI 提示词预设模式
   customPrompts: string[]; // 三个自定义提示词模版（promptPreset = custom-1/2/3 时对应生效）
@@ -232,13 +243,14 @@ export const DEFAULT_SETTINGS: FleurSettings = {
   apiKey: '',
   secretStorageMode: 'system',
   baseUrl: 'https://api.deepseek.com/v1',
-  model: 'deepseek-chat',
+  model: 'deepseek-flash',
+  deepseekThinking: false,
   temperature: 0.7,
   promptPreset: 'default',
   customPrompts: ['', '', ''],
   annotationLimit: 250,
   highlightColors: ['#D4A017', '#2979C4', '#D32F2F'], // 深金、深蓝、深红
-  highlightOpacity: 100, // 默认不透明，与 1.9.4 之前观感一致
+  highlightOpacity: DEFAULT_HIGHLIGHT_OPACITY, // 默认半透明，避免不透明底色盖住正文
   underlineColor: '#6B0000', // 极深红
   showCommentBubbles: true,
   noteFolder: 'FleurPDF',
@@ -291,7 +303,7 @@ export class FleurSettingTab extends PluginSettingTab {
     new Setting(containerEl).setName('AI 配置').setHeading();
 
     const PROVIDER_DEFAULTS: Record<string, { baseUrl: string; model: string }> = {
-      deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-chat' },
+      deepseek: { baseUrl: 'https://api.deepseek.com/v1', model: 'deepseek-flash' },
       openai: { baseUrl: 'https://api.openai.com/v1', model: 'gpt-3.5-turbo' },
       zhipu: { baseUrl: 'https://open.bigmodel.cn/api/paas/v4', model: 'glm-4' },
       moonshot: { baseUrl: 'https://api.moonshot.cn/v1', model: 'moonshot-v1-8k' },
@@ -377,6 +389,8 @@ export class FleurSettingTab extends PluginSettingTab {
         text.inputEl.autocomplete = 'off';
       });
 
+    let syncThinkingSetting: () => void = () => {};
+
     new Setting(containerEl)
       .setName('Base URL')
       .setDesc('API 基础 URL（请使用 https://；http:// 仅限本机或完全可信的内网，否则 Key 与选中文本会明文传输）')
@@ -386,18 +400,41 @@ export class FleurSettingTab extends PluginSettingTab {
         .onChange(async (value) => {
           this.plugin.settings.baseUrl = value;
           await this.plugin.saveSettings();
+          syncThinkingSetting();
         }));
 
     new Setting(containerEl)
       .setName('模型')
-      .setDesc('使用的 AI 模型')
+      .setDesc('使用的 AI 模型（DeepSeek 默认 deepseek-flash）')
       .addText(text => text
-        .setPlaceholder('deepseek-chat')
+        .setPlaceholder('deepseek-flash')
         .setValue(this.plugin.settings.model)
         .onChange(async (value) => {
           this.plugin.settings.model = value;
           await this.plugin.saveSettings();
+          syncThinkingSetting();
         }));
+
+    // DeepSeek 思考模式：仅对支持思考开关的模型显示（deepseek-flash 等服务端默认开启，
+    // 关闭时由 ai-service 显式发 thinking.type=disabled，避免白白等待推理阶段）。
+    const thinkingSetting = new Setting(containerEl)
+      .setName('DeepSeek 思考模式')
+      .setDesc('仅对 deepseek-flash 等支持思考模式的 DeepSeek 模型生效。默认关闭以保持响应速度；开启后模型会先推理再给出最终回答。')
+      .addToggle(toggle => toggle
+        .setValue(this.plugin.settings.deepseekThinking === true)
+        .onChange(async (value) => {
+          this.plugin.settings.deepseekThinking = value;
+          await this.plugin.saveSettings();
+        }));
+    syncThinkingSetting = () => {
+      const visible = supportsDeepSeekThinking(
+        this.plugin.settings.aiProvider,
+        this.plugin.settings.baseUrl,
+        this.plugin.settings.model,
+      );
+      thinkingSetting.settingEl.style.display = visible ? '' : 'none';
+    };
+    syncThinkingSetting();
 
     // 温度参数
     new Setting(containerEl)
@@ -540,6 +577,9 @@ export class FleurSettingTab extends PluginSettingTab {
                   model,
                   messages: [{ role: 'user', content: 'hi' }],
                   max_tokens: 5,
+                  ...(supportsDeepSeekThinking(this.plugin.settings.aiProvider, baseUrl, model)
+                    ? { thinking: { type: 'disabled' } }
+                    : {}),
                 }),
                 // 让 4xx/5xx 走下面的状态码分支，而不是一律被 catch 成「网络错误」。
                 // 401 密钥错、403 无权限或地区不支持、404 路径或模型名错、429 限流都要能分辨出来。
@@ -697,10 +737,10 @@ export class FleurSettingTab extends PluginSettingTab {
       `高亮底色的不透明度，当前 ${pct}%。调低后正文更透出来，适合密集批注；只影响显示，不改写已保存的标注。`;
     const hlOpacitySetting = new Setting(containerEl)
       .setName('高亮透明度')
-      .setDesc(hlOpacityDesc(this.plugin.settings.highlightOpacity ?? 100))
+      .setDesc(hlOpacityDesc(this.plugin.settings.highlightOpacity ?? DEFAULT_HIGHLIGHT_OPACITY))
       .addSlider(slider => slider
         .setLimits(10, 100, 5)
-        .setValue(this.plugin.settings.highlightOpacity ?? 100)
+        .setValue(this.plugin.settings.highlightOpacity ?? DEFAULT_HIGHLIGHT_OPACITY)
         .setDynamicTooltip()
         .onChange(async (value: number) => {
           this.plugin.settings.highlightOpacity = value;

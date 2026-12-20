@@ -121,6 +121,24 @@ test('本端批注被对端墓碑删除 → 消失且墓碑带回归本端', () 
 	assert.equal(changed, true);
 });
 
+// ── 删除划线后旧同步副本不得复活 ──
+test('本端删除划线并写墓碑 → 旧同步副本里的同条划线被过滤（侧边栏不会删不掉）', () => {
+	const local = { fileId: 'a.pdf', annotations: [], tombstones: { u1: 5000 } };
+	const remote = { version: 1, file: 'a.pdf', updatedAt: '', tombstones: {},
+		annotations: [mkAnn('u1', { type: 'underline', createdAt: 1000, underlineStyle: 'solid' })] };
+	const { data, changed } = mergeAnnotationData(local, remote);
+	assert.deepEqual(data.annotations, []);
+	assert.equal(changed, false);
+});
+test('删除时未带墓碑（旧缺陷路径）才会被旧副本复活 → 证明墓碑必须与删除同次落盘', () => {
+	const local = { fileId: 'a.pdf', annotations: [], tombstones: {} };
+	const remote = { version: 1, file: 'a.pdf', updatedAt: '', tombstones: {},
+		annotations: [mkAnn('u1', { type: 'underline', createdAt: 1000 })] };
+	const { data, changed } = mergeAnnotationData(local, remote);
+	assert.deepEqual(data.annotations.map(a => a.id), ['u1']);
+	assert.equal(changed, true);
+});
+
 // ── AI 结果同规则 ──
 test('AI 结果：远端收编 + 墓碑生效', () => {
 	const local = { fileId: 'a.pdf', annotations: [], aiResults: [{ id: 'ai1', text: '', question: 'q', answer: 'a', createdAt: 1000 }] };

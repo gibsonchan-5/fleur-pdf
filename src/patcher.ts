@@ -13,6 +13,7 @@ import { AIChatPanel } from './ai-chat-modal';
 import { markdownToPlain } from './md-utils';
 import { normalizeWhitespace } from './text-utils';
 import { withAlpha } from './color-utils';
+import { DEFAULT_HIGHLIGHT_OPACITY } from './settings';
 import { safeHexColor } from './sanitize';
 import { getFleurDictBridge, isDictWord, type FleurDictBridge } from './dict-bridge';
 import { StandaloneDictPopup } from './standalone-dict';
@@ -57,6 +58,8 @@ interface SelectionSnapshot {
   endPage?: number;
   timestamp: number;
   pages: PageSelection[];
+  /** 选区所在 PDF 的文件路径（按节点自己的容器判定，不依赖全局活动文件） */
+  filePath?: string | null;
 }
 
 /** 视口坐标系下的选区包围盒（range.getBoundingClientRect 的并集，单位 CSS px）。 */
@@ -295,6 +298,9 @@ export class PDFPatcher {
 
   // ── 标注恢复相关 ──
   private currentPagePath: string | null = null;
+  /** 当前 viewer/resize 观察器盯着的路径与容器（bodyObserver 据此只在变化时重挂） */
+  private watchedPath: string | null = null;
+  private watchedContainer: HTMLElement | null = null;
   private restoreTimer: number | null = null;
   private pdfViewerObserver: MutationObserver | null = null;
   private pdfResizeObserver: ResizeObserver | null = null;
@@ -361,8 +367,8 @@ export class PDFPatcher {
           // 保证本次恢复从干净的 attempt 0 开始，且旧文件的在途恢复不会画到新文件上
           this.invalidateRestoreState();
           this.currentPagePath = file.path;
-          this.scheduleRestore(file.path);
           this.startPdfViewerWatcher();
+          this.scheduleRestore(file.path);
         } else {
           this.currentPagePath = null;
           this.invalidateRestoreState();
@@ -371,12 +377,16 @@ export class PDFPatcher {
       })
     );
 
-    // 监听 active-leaf-change（切换 tab 回来时也触发）
+    // 监听 active-leaf-change（切换 tab / 分屏窗格回来时也触发）
     this.plugin.registerEvent(
       this.plugin.app.workspace.on('active-leaf-change', (leaf) => {
         const file = (leaf?.view as any)?.file;
         if (file?.extension === 'pdf') {
-          if (file.path !== this.currentPagePath) {
+          // 同一 PDF 开在多个分屏窗格时路径不变，但活动窗格换了：
+          // 仍要重建 watcher 指向当前活动窗格并触发恢复，否则另一个窗格永远拿不到批注
+          const pathChanged = file.path !== this.currentPagePath;
+          const containerChanged = this.getPdfContainerForPath(file.path) !== this.watchedContainer;
+          if (pathChanged || containerChanged) {
             this.invalidateRestoreState();
             this.currentPagePath = file.path;
             this.startPdfViewerWatcher();
@@ -386,12 +396,16 @@ export class PDFPatcher {
       })
     );
 
-    // 在 body 上监听 PDF viewer 容器出现
+    // 在 body 上监听 PDF viewer 容器出现 / 重建；只在盯着的容器变了时才重挂观察器，
+    // 不再每次 DOM 变动都 disconnect + observe 一遍（多 PDF 切换时会把正在恢复的链打断）
     this.bodyObserver?.disconnect();
     const bodyWatcher = new MutationObserver(() => {
-      if (this.currentPagePath && this.getPdfContainer()) {
-        this.startPdfViewerWatcher();
-      }
+      if (!this.currentPagePath) return;
+      const container = this.getPdfContainer();
+      if (!container) return;
+      if (container === this.watchedContainer && this.watchedPath === this.currentPagePath) return;
+      this.startPdfViewerWatcher();
+      this.scheduleRestore(this.currentPagePath, 0);
     });
     bodyWatcher.observe(document.body, { childList: true, subtree: true });
     this.bodyObserver = bodyWatcher;
@@ -406,18 +420,22 @@ export class PDFPatcher {
       this.pdfResizeObserver.disconnect();
       this.pdfResizeObserver = null;
     }
+    this.watchedPath = null;
+    this.watchedContainer = null;
     this.stopTextLayerWake();
   }
 
-  /** 用 MutationObserver 直接监听 PDF viewer 容器内的 .page 元素变化 */
+  /** 用 MutationObserver 直接监听当前 PDF viewer 容器内的 .page 元素变化 */
   private startPdfViewerWatcher() {
     this.stopPdfViewerWatcher();
 
     // 必须按当前 PDF 文件定位容器：多开 PDF 时全局取到的是另一份文档的容器，
     // 观察器会盯着错误的 DOM，本文件的页面新增/重建永远触发不了恢复。
-    const container = this.getPdfContainer()
-      ?? document.querySelector('.pdf-viewer, .pdf-scroll-container, .pdf-container, .pdfViewer');
-    if (!container) return;
+    const watchedPath = this.currentPagePath;
+    const container = watchedPath ? this.getPdfContainerForPath(watchedPath) : null;
+    if (!container || !watchedPath) return; // 等 bodyObserver 在容器出现后重挂
+    this.watchedPath = watchedPath;
+    this.watchedContainer = container;
 
     this.pdfViewerObserver = new MutationObserver((mutations) => {
       const hasNewPages = mutations.some(m =>
@@ -442,8 +460,9 @@ export class PDFPatcher {
         )
       );
 
-      if ((hasNewPages || lostHighlights) && this.currentPagePath) {
-        this.scheduleRestore(this.currentPagePath);
+      // 用创建观察器时捕获的路径，避免切走后旧观察器仍替新文件触发恢复
+      if ((hasNewPages || lostHighlights) && this.watchedPath === watchedPath) {
+        this.scheduleRestore(watchedPath);
       }
     });
 
@@ -451,8 +470,8 @@ export class PDFPatcher {
 
     // 新增：监听容器宽度变化（侧边栏收起/展开会改变 PDF 容器尺寸，触发 PDF.js 重渲染）
     this.pdfResizeObserver = new ResizeObserver(() => {
-      if (this.currentPagePath) {
-        this.scheduleRestore(this.currentPagePath);
+      if (this.watchedPath === watchedPath) {
+        this.scheduleRestore(watchedPath);
       }
     });
     this.pdfResizeObserver.observe(container);
@@ -525,10 +544,8 @@ export class PDFPatcher {
 
   private armTextLayerWake(filePath: string) {
     this.stopTextLayerWake();
-    // 同 startPdfViewerWatcher：文本层唤醒器也必须盯本文件的容器，
-    // 否则多开 PDF 时会观察另一份文档，本文件晚渲染的文本层永远唤不醒恢复。
-    const container = this.getPdfContainer()
-      ?? document.querySelector('.pdf-viewer, .pdf-scroll-container, .pdf-container, .pdfViewer');
+    // 文本层唤醒器只盯该文件自己的容器，不能落到别的 PDF 上
+    const container = this.getPdfContainerForPath(filePath);
     if (!container) return;
     const fire = () => {
       this.stopTextLayerWake();
@@ -567,9 +584,9 @@ export class PDFPatcher {
       return;
     }
     this.currentPagePath = file.path;
+    // 用户显式操作优先：作废在途与排队的恢复链（含旧文件），再从 attempt 0 开始
+    this.invalidateRestoreState();
     this.startPdfViewerWatcher();
-    // 用户显式操作优先：清掉排队中的重试链，避免被 scheduleRestore 的互斥规则吞掉
-    this.cancelPendingRestore();
     this.scheduleRestore(file.path, 0);
     new Notice('正在重新渲染标注…');
   }
@@ -577,13 +594,31 @@ export class PDFPatcher {
   /**
    * 按路径重绘标注（跨设备同步合并完成后调用，与 restoreNow 同一套流水线，
    * 但不检查「活动文件」也不弹 Notice —— 同步事件可能来自非活动文件路径）。
+   *
+   * 多 PDF 并存时只在目标就是当前活动 PDF 时才更新全局恢复目标与观察器：
+   * 后台 PDF 的同步副本变更不得抢占 currentPagePath / watcher（否则会把
+   * 当前书的批注恢复/侧边栏刷新带偏），等切到它时 file-open 会再触发。
    */
   resyncPdf(filePath: string): void {
+    if (!this.isCurrentPdfPath(filePath)) return;
     this.currentPagePath = filePath;
+    this.invalidateRestoreState();
     this.startPdfViewerWatcher();
-    // 同步事件优先：清掉排队中的重试链，避免被 scheduleRestore 的互斥规则吞掉
-    this.cancelPendingRestore();
     this.scheduleRestore(filePath, 0);
+  }
+
+  /** 当前活动/正在显示的 PDF 路径（多 PDF 切换时用来判定同步事件是否该动 UI） */
+  getCurrentPdfPath(): string | null {
+    const active = this.plugin.app.workspace.getActiveFile();
+    if (active?.extension === 'pdf') return active.path;
+    return this.currentPagePath;
+  }
+
+  /** 目标路径是否就是当前活动 PDF（活动文件不是 PDF 时按 currentPagePath 判定） */
+  isCurrentPdfPath(filePath: string): boolean {
+    const active = this.plugin.app.workspace.getActiveFile();
+    if (active) return active.extension === 'pdf' && active.path === filePath;
+    return this.currentPagePath === filePath;
   }
 
   /** 诊断当前 PDF 的 DOM 结构（不依赖控制台，直接弹 Notice） */
@@ -666,7 +701,8 @@ export class PDFPatcher {
         console.warn(`[FleurPDF] restore: 读到 0 条标注，但会话内已知 ${known} 条 —— 2s 后复查（疑似 sidecar 读取时序）`);
         this.lastKnownAnnCount.set(filePath, 0);
         window.setTimeout(() => {
-          if (this.currentPagePath === filePath) void this.restoreAnnotationsForFile(filePath, 0);
+          // 只在目标 PDF 仍打开时复查（多 PDF 切换后旧文件的延迟复查不能越权）
+          if (this.hasPdfLeafForPath(filePath)) void this.restoreAnnotationsForFile(filePath, 0);
         }, 2000);
       }
       return;
@@ -674,6 +710,15 @@ export class PDFPatcher {
     this.lastKnownAnnCount.set(filePath, data.annotations.length);
 
     const MAX_ATTEMPTS = 6;
+    // 恢复严格限定在该文件自己的 PDF 容器内（不依赖全局 currentPagePath）：
+    // 切换多个 PDF / 后台同步重绘时，绝不能把 A 书批注画到 B 书页面。
+    let scope = this.getPdfContainerForPath(filePath);
+    if (!scope) {
+      if (attempt < MAX_ATTEMPTS && this.hasPdfLeafForPath(filePath)) {
+        this.scheduleRestore(filePath, attempt + 1);
+      }
+      return;
+    }
     let restored = 0;
     let needsRetry = false;
 
@@ -681,10 +726,17 @@ export class PDFPatcher {
       const startPage = ann.page;
       const endPage = ann.endPage || ann.page;
 
+      // 视图可能在本轮 await 期间被重建：每个标注开始前重取该文件容器
+      scope = this.getPdfContainerForPath(filePath);
+      if (!scope) {
+        needsRetry = true;
+        continue;
+      }
+
       // ── 跨页标注：先把标注文本按页切分，再逐页匹配 ──
       let pagePortions: Array<{ page: number; text: string }>;
       if (endPage > startPage) {
-        const split = this.splitAnnotationTextByPage(ann.text, startPage, endPage);
+        const split = this.splitAnnotationTextByPage(ann.text, startPage, endPage, scope);
         pagePortions = Array.from(split.entries()).map(([page, text]) => ({ page, text }));
         if (pagePortions.length === 0) {
           needsRetry = true;
@@ -699,7 +751,7 @@ export class PDFPatcher {
       let anyPageProcessed = false;
 
       for (const { page, text } of pagePortions) {
-        const pageEl = this.findPageByNumber(page);
+        const pageEl = this.findPageByNumber(page, scope);
         if (!pageEl) {
           needsRetry = true;
           continue;
@@ -710,6 +762,10 @@ export class PDFPatcher {
         const ready = await this.waitForTextLayer(pageEl, attempt === 0 ? 5000 : 1500);
         // 等待期间发生了删除：data 已过期，绝不能再把这些标注画回去
         if (epoch !== this.restoreEpoch) return;
+        if (!pageEl.isConnected) {
+          needsRetry = true;
+          continue;
+        }
         if (!ready) {
           needsRetry = true;
           continue;
@@ -760,7 +816,7 @@ export class PDFPatcher {
 
       if (ann.type === 'highlight' || ann.type === 'comment') {
         const hlColor = safeHexColor(ann.color, '#FFC107');
-        const hlFill = withAlpha(hlColor, this.plugin.settings.highlightOpacity ?? 100);
+        const hlFill = withAlpha(hlColor, this.plugin.settings.highlightOpacity ?? DEFAULT_HIGHLIGHT_OPACITY);
         allSegments.forEach((seg) => {
           this.wrapAndStyle(seg, (el) => {
             el.setCssStyles({ background: hlFill });
@@ -814,6 +870,14 @@ export class PDFPatcher {
     } else {
       this.stopTextLayerWake();
     }
+  }
+
+  /** 按文件路径定位某条标注当前的第一个 DOM 锚点（多分屏时优先指定 PDF 的容器） */
+  findAnnotationAnchor(annId: string, filePath?: string | null): HTMLElement | null {
+    const path = filePath ?? this.currentPagePath ?? this.plugin.app.workspace.getActiveFile()?.path ?? null;
+    const scope = this.getPdfContainerForPath(path);
+    if (scope) return scope.querySelector(`[data-ann-id="${annId}"]`) as HTMLElement | null;
+    return document.querySelector(`[data-ann-id="${annId}"]`) as HTMLElement | null;
   }
 
   /** 找到某个批注 ID 对应的第一个已标注 span */
@@ -888,6 +952,10 @@ export class PDFPatcher {
       endPage: pageRange.end > pageRange.start ? pageRange.end : undefined,
       timestamp: Date.now(),
       pages,
+      // 选区属于哪个 PDF：按选区节点自己的容器判定（多分屏/后台窗格/侧边栏焦点时仍准确）
+      filePath: this.getPdfPathForNode(range.startContainer)
+        ?? this.plugin.app.workspace.getActiveFile()?.path
+        ?? null,
     };
   }
 
@@ -904,10 +972,13 @@ export class PDFPatcher {
       const e = this.pageNumber(ep);
       if (s && e) return { start: Math.min(s, e), end: Math.max(s, e) };
     }
-    // 端点定位失败 → 扫描页面交集（限定当前 PDF：多开时全局扫描会混入其他文档的页码）
+    // 端点定位失败 → 扫描页面交集（按选区所在容器收敛，多开时全局扫描会混入其他文档的页码）
     let min = Infinity;
     let max = -Infinity;
-    const scanScope: ParentNode = this.getPdfContainer() ?? document;
+    const nodeScope = this.scopeForNode(range.startContainer);
+    const scanScope: ParentNode = nodeScope !== document
+      ? nodeScope
+      : (this.getPdfContainer() ?? document);
     scanScope.querySelectorAll('.page').forEach((p) => {
       const el = p as HTMLElement;
       try {
@@ -1073,7 +1144,7 @@ export class PDFPatcher {
     if (hitAnnIds.length > 0 && !el?.closest?.('.fleur-comment-bubble')) {
       e.preventDefault();
       e.stopPropagation();
-      void this.showClearAnnotationMenu(e.clientX, e.clientY, hitAnnIds);
+      void this.showClearAnnotationMenu(e.clientX, e.clientY, hitAnnIds, this.getPdfPathForNode(e.target as Node | null));
     }
   }
 
@@ -1249,6 +1320,48 @@ export class PDFPatcher {
     );
   }
 
+  /** 某文件对应的全部已挂载 PDF 容器；同一 PDF 多分屏时活动窗格排最前 */
+  private getPdfContainersForPath(path: string): HTMLElement[] {
+    const out: HTMLElement[] = [];
+    if (!path) return out;
+    try {
+      const leaves = this.plugin.app.workspace.getLeavesOfType('pdf');
+      for (const leaf of leaves) {
+        const view = leaf.view as unknown as { file?: { path?: string }; containerEl?: HTMLElement };
+        if (view?.file?.path !== path) continue;
+        const el = view.containerEl;
+        if (el && el.isConnected) out.push(el);
+      }
+      const activeLeaf = (this.plugin.app.workspace as unknown as {
+        activeLeaf?: { view?: { file?: { path?: string }; containerEl?: HTMLElement } };
+      }).activeLeaf;
+      const activeView = activeLeaf?.view;
+      if (activeView?.file?.path === path && activeView.containerEl) {
+        const idx = out.indexOf(activeView.containerEl);
+        if (idx > 0) out.unshift(...out.splice(idx, 1));
+      }
+    } catch {
+      // 视图未就绪 / 非 PDF 视图：返回已找到的容器
+    }
+    return out;
+  }
+
+  /** 按文件路径取该 PDF 的视图容器（不依赖全局 currentPagePath，避免多 PDF 串书） */
+  private getPdfContainerForPath(path: string | null | undefined): HTMLElement | null {
+    if (!path) return null;
+    return this.getPdfContainersForPath(path)[0] ?? null;
+  }
+
+  /** 该路径是否仍有一个已打开的 PDF leaf（含视图尚未挂载的瞬间） */
+  private hasPdfLeafForPath(path: string): boolean {
+    try {
+      const leaves = this.plugin.app.workspace.getLeavesOfType('pdf');
+      return leaves.some((leaf) => (leaf.view as unknown as { file?: { path?: string } })?.file?.path === path);
+    } catch {
+      return false;
+    }
+  }
+
   /**
    * 当前 PDF 文件的视图容器。
    *
@@ -1268,19 +1381,7 @@ export class PDFPatcher {
         this.currentPagePath = path;
       }
     }
-    if (!path) return null;
-    try {
-      const leaves = this.plugin.app.workspace.getLeavesOfType('pdf');
-      for (const leaf of leaves) {
-        const view = leaf.view as unknown as { file?: { path?: string }; containerEl?: HTMLElement };
-        if (view?.file?.path !== path) continue;
-        const el = view.containerEl;
-        if (el && el.isConnected) return el;
-      }
-    } catch {
-      // 视图未就绪 / 非 PDF 视图：退回全局查找
-    }
-    return null;
+    return this.getPdfContainerForPath(path);
   }
 
   /** 节点所在的 PDF 视图作用域：优先节点自己的 leaf，兜底当前 PDF 容器，最后才是 document */
@@ -1292,9 +1393,39 @@ export class PDFPatcher {
     return leaf ?? this.getPdfContainer() ?? document;
   }
 
-  /** 根据页码查找页面元素（限定在当前 PDF 的容器内） */
-  private findPageByNumber(pageNum: number): HTMLElement | null {
-    const scope: ParentNode = this.getPdfContainer() ?? document;
+  /** 节点所在的 PDF 文件路径（按节点自己的视图容器判定，不依赖活动文件） */
+  private getPdfPathForNode(node: Node | null): string | null {
+    const el = node?.nodeType === Node.TEXT_NODE
+      ? (node as Text).parentElement
+      : (node as HTMLElement | null);
+    if (!el) return null;
+    try {
+      for (const leaf of this.plugin.app.workspace.getLeavesOfType('pdf')) {
+        const view = leaf.view as unknown as { file?: { path?: string }; containerEl?: HTMLElement };
+        if (view?.file?.path && view.containerEl?.contains(el)) return view.file.path;
+      }
+    } catch {
+      // 视图未就绪
+    }
+    return null;
+  }
+
+  /**
+   * 根据页码查找页面元素，限定在指定容器内。
+   * - 传 scope（节点/元素）：只在该作用域找；
+   * - 传字符串（文件路径）：只在该文件自己的 PDF 容器内找，找不到返回 null（不跨书兜底）；
+   * - 不传：沿用当前 PDF 容器（历史调用）。
+   */
+  private findPageByNumber(pageNum: number, scopeOrPath?: ParentNode | string | null): HTMLElement | null {
+    let scope: ParentNode | null;
+    if (typeof scopeOrPath === 'string') {
+      scope = this.getPdfContainerForPath(scopeOrPath);
+    } else if (scopeOrPath) {
+      scope = scopeOrPath;
+    } else {
+      scope = this.getPdfContainer() ?? document;
+    }
+    if (!scope) return null;
     const pages = scope.querySelectorAll('.page');
     for (const page of Array.from(pages)) {
       const num = parseInt(page.getAttribute('data-page-number') || '0');
@@ -1354,8 +1485,8 @@ export class PDFPatcher {
 
     const { text, pageNum, endPage, pages } = snapshot;
 
-    // 预先捕获文件路径（菜单显示后 PDF 视图可能失去焦点）
-    const filePath = this.plugin.app.workspace.getActiveFile()?.path ?? null;
+    // 预先捕获文件路径（按选区所属容器，其次活动文件；菜单显示后 PDF 视图可能失去焦点）
+    const filePath = snapshot.filePath ?? this.plugin.app.workspace.getActiveFile()?.path ?? null;
 
     // 解析点击处各标注层的类型（用于清除项的分层标签；存储缺失时退化为通用标签）
     const hitItems: { id: string; ann?: Annotation }[] = hitAnnIds.map((id) => ({ id }));
@@ -1568,7 +1699,7 @@ export class PDFPatcher {
         iconEraser(clearBtn);
         clearBtn.addEventListener('click', () => {
           close();
-          void this.removeAnnotationFromPdf(item.id, item.ann);
+          void this.removeAnnotationFromPdf(item.id, item.ann, filePath);
         });
       }
     }
@@ -1732,19 +1863,19 @@ export class PDFPatcher {
     if (ids.length === 0) return;
     e.preventDefault();
     e.stopPropagation();
-    void this.showClearAnnotationMenu(e.clientX, e.clientY, ids);
+    void this.showClearAnnotationMenu(e.clientX, e.clientY, ids, this.getPdfPathForNode(e.target as Node | null));
   }
 
   /** 无选区右键命中标注 → 原生菜单分层列出清除项（与批注气泡右键菜单风格一致） */
-  private async showClearAnnotationMenu(x: number, y: number, annIds: string[]) {
-    const file = this.plugin.app.workspace.getActiveFile();
-    const data = file ? await this.plugin.store.load(file.path) : null;
+  private async showClearAnnotationMenu(x: number, y: number, annIds: string[], filePath?: string | null) {
+    const path = filePath ?? this.plugin.app.workspace.getActiveFile()?.path ?? null;
+    const data = path ? await this.plugin.store.load(path) : null;
     const menu = new Menu();
     for (const id of annIds) {
       const ann = data?.annotations.find((a) => a.id === id);
       menu.addItem((item) => {
         item.setTitle(this.describeAnnotation(ann)).setIcon('eraser');
-        item.onClick(() => void this.removeAnnotationFromPdf(id, ann));
+        item.onClick(() => void this.removeAnnotationFromPdf(id, ann, path));
       });
     }
     menu.showAtPosition({ x, y });
@@ -1760,18 +1891,20 @@ export class PDFPatcher {
   }
 
   /** 从存储与 DOM 中移除一条标注（含跨页全部片段、批注气泡），并刷新侧边栏 */
-  private async removeAnnotationFromPdf(annId: string, ann?: Annotation) {
-    const file = this.plugin.app.workspace.getActiveFile();
-    if (!file) return;
+  private async removeAnnotationFromPdf(annId: string, ann?: Annotation, filePath?: string | null) {
+    const path = filePath ?? this.plugin.app.workspace.getActiveFile()?.path ?? null;
+    if (!path) return;
     // 先使在途/排队的恢复失效（同步执行，抢在任何 await 之前）：
     // 否则删除期间正在等 textLayer 的恢复会把旧数据里的标注重新画回原文
     this.invalidateRestoreState();
-    const data = await this.plugin.store.load(file.path);
+    const data = await this.plugin.store.load(path);
     const target = ann ?? data.annotations.find((a) => a.id === annId);
     data.annotations = data.annotations.filter((a) => a.id !== annId);
+    // 删除与墓碑同一次 save 落盘，确保随后的同步推写/拉取都能按墓碑过滤掉旧副本
+    this.plugin.store.markAnnotationsDeleted(data, [annId]);
     await this.plugin.store.save(data);
-    // 保存成功后记墓碑：此后 restore 一旦再见到该 id（回写/同步拉回），跳过并自愈
-    this.recordDeletedAnnIds([annId], file.path);
+    // 持久墓碑已随 save 写入；这里只补会话内存墓碑（拦住在途恢复）
+    this.recordDeletedAnnIds([annId]);
     this.clearAnnotationDom(annId, target);
     this.pruneFlashSpans();
     this.removeCommentBubble(annId);
@@ -1784,12 +1917,12 @@ export class PDFPatcher {
       this.sweepOrphanBubbles(keepIds);
     }
     new Notice('已清除', 2000);
-    void this.plugin.getSidebar()?.refresh(file.path);
+    void this.plugin.getSidebar()?.refresh(path);
   }
 
   /** 清扫指定页上的孤儿气泡：id 不在保留集合中（或缺 id）的气泡全部移除 */
-  sweepBubblesForPage(pageNum: number, keepIds: Set<string>) {
-    const pageEl = this.findPageByNumber(pageNum);
+  sweepBubblesForPage(pageNum: number, keepIds: Set<string>, filePath?: string | null) {
+    const pageEl = this.findPageByNumber(pageNum, filePath ?? undefined);
     if (!pageEl) return;
     pageEl.querySelectorAll('.fleur-comment-bubble').forEach((el) => {
       const bubble = el as HTMLElement;
@@ -1853,12 +1986,12 @@ export class PDFPatcher {
    * 对每一页应用样式。segments 已失效（PDF.js 重渲染导致节点脱离文档）时，
    * 用该页的选中文本在 textLayer 中重新匹配。返回成功着色的 span 列表。
    */
-  private styleAllPages(pages: PageSelection[], styleFn: (el: HTMLElement) => void): HTMLElement[] {
+  private styleAllPages(pages: PageSelection[], styleFn: (el: HTMLElement) => void, filePath?: string | null): HTMLElement[] {
     const styledSpans: HTMLElement[] = [];
     for (const ps of pages) {
       let segs = ps.segments.filter((s) => s.textNode.isConnected && s.textNode.parentNode !== null);
       if (segs.length === 0 && ps.text.trim()) {
-        const pageEl = this.findPageByNumber(ps.page);
+        const pageEl = this.findPageByNumber(ps.page, filePath ?? undefined);
         const textLayer = pageEl?.querySelector('.textLayer') as HTMLElement | null;
         if (textLayer) {
           segs = this._collectByTextMatch(ps.text, textLayer);
@@ -1878,16 +2011,17 @@ export class PDFPatcher {
    */
   private deepFallback(
     text: string, pageNum: number, endPage: number | undefined,
-    styleFn: (el: HTMLElement) => void
+    styleFn: (el: HTMLElement) => void,
+    filePath?: string | null
   ): HTMLElement[] {
     const spans: HTMLElement[] = [];
     const last = endPage ?? pageNum;
     const portions = last > pageNum
-      ? this.splitAnnotationTextByPage(text, pageNum, last)
+      ? this.splitAnnotationTextByPage(text, pageNum, last, filePath ?? undefined)
       : new Map<number, string>([[pageNum, text]]);
     for (const [page, portion] of portions) {
       if (!portion) continue;
-      const pageEl = this.findPageByNumber(page);
+      const pageEl = this.findPageByNumber(page, filePath ?? undefined);
       const textLayer = pageEl?.querySelector('.textLayer') as HTMLElement | null;
       if (!textLayer) continue;
       for (const seg of this._collectByTextMatch(portion, textLayer)) {
@@ -1909,14 +2043,14 @@ export class PDFPatcher {
     if (!annId) return '';
 
     const styleFn = (el: HTMLElement) => {
-      el.setCssStyles({ background: withAlpha(safeColor, this.plugin.settings.highlightOpacity ?? 100) });
+      el.setCssStyles({ background: withAlpha(safeColor, this.plugin.settings.highlightOpacity ?? DEFAULT_HIGHLIGHT_OPACITY) });
       el.addClass('fleur-highlight');
       el.dataset['annId'] = annId;
       el.dataset['annColor'] = safeColor;
     };
-    let spans = this.styleAllPages(pages, styleFn);
+    let spans = this.styleAllPages(pages, styleFn, filePath);
     if (spans.length === 0) {
-      spans = this.deepFallback(text, pageNum, endPage, styleFn);
+      spans = this.deepFallback(text, pageNum, endPage, styleFn, filePath);
     }
     if (spans.length === 0) {
       new Notice('标注已保存，但暂未定位到文本位置；可用命令「重新渲染标注」恢复显示');
@@ -1948,9 +2082,9 @@ export class PDFPatcher {
       el.setCssProps({ '--fleur-underline-color': safeColor });
       el.dataset['annId'] = annId;
     };
-    let spans = this.styleAllPages(pages, styleFn);
+    let spans = this.styleAllPages(pages, styleFn, filePath);
     if (spans.length === 0) {
-      spans = this.deepFallback(text, pageNum, endPage, styleFn);
+      spans = this.deepFallback(text, pageNum, endPage, styleFn, filePath);
     }
     if (spans.length === 0) {
       new Notice('标注已保存，但暂未定位到文本位置；可用命令「重新渲染标注」恢复显示');
@@ -2059,14 +2193,14 @@ export class PDFPatcher {
       try {
         // 4. 高亮文本（segments 失效时按页内文本重新定位，仍失败则深度回退）
         const styleFn = (el: HTMLElement) => {
-          el.setCssStyles({ background: withAlpha(hlColor, this.plugin.settings.highlightOpacity ?? 100) });
+          el.setCssStyles({ background: withAlpha(hlColor, this.plugin.settings.highlightOpacity ?? DEFAULT_HIGHLIGHT_OPACITY) });
           el.addClass('fleur-highlight');
           el.dataset['annId'] = annId;
           el.dataset['annColor'] = hlColor;
         };
-        let styledSpans = this.styleAllPages(pages, styleFn);
+        let styledSpans = this.styleAllPages(pages, styleFn, path);
         if (styledSpans.length === 0) {
-          styledSpans = this.deepFallback(text, pageNum, endPage, styleFn);
+          styledSpans = this.deepFallback(text, pageNum, endPage, styleFn, path);
         }
 
         // 5. 添加气泡（使用最新的 DOM 引用）
@@ -2203,9 +2337,12 @@ export class PDFPatcher {
       actions.addClass('fleur-comment-bubble-actions');
 
       const editBtn = actions.createEl('button');
+      editBtn.type = 'button';
       editBtn.addClass('fleur-comment-bubble-action');
       editBtn.title = '编辑批注';
+      editBtn.setAttribute('aria-label', '编辑批注');
       setIcon(editBtn, 'pencil');
+      editBtn.createSpan({ cls: 'fleur-comment-bubble-action-label', text: '编辑' });
       editBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         this.closeOpenBubble();
@@ -2213,10 +2350,13 @@ export class PDFPatcher {
       });
 
       const delBtn = actions.createEl('button');
+      delBtn.type = 'button';
       delBtn.addClass('fleur-comment-bubble-action');
       delBtn.addClass('is-danger');
       delBtn.title = '删除批注';
+      delBtn.setAttribute('aria-label', '删除批注');
       setIcon(delBtn, 'trash-2');
+      delBtn.createSpan({ cls: 'fleur-comment-bubble-action-label', text: '删除' });
       delBtn.addEventListener('click', (e) => {
         e.stopPropagation();
         this.closeOpenBubble();
@@ -2234,6 +2374,11 @@ export class PDFPatcher {
 
     wrapper.appendChild(icon);
     wrapper.appendChild(popup);
+
+    // 弹卡贴近视口 / PDF 容器边缘时自动翻转或平移（桌面端 hover 触发，移动端点开时触发）
+    wrapper.addEventListener('mouseenter', () => {
+      if (!Platform.isMobile) this.positionBubblePopup(wrapper);
+    });
 
     wrapper.addEventListener('contextmenu', (e) => {
       e.preventDefault();
@@ -2270,12 +2415,18 @@ export class PDFPatcher {
   /** 当前点开的气泡（is-open），以及它的「点外部收起」监听。同一时间至多一个。 */
   private openBubble: HTMLElement | null = null;
   private bubbleOutsideCloser: ((e: Event) => void) | null = null;
+  /** 当前点开的气泡在窗口尺寸变化 / 转屏后的重新定位监听。 */
+  private bubbleResizeHandler: (() => void) | null = null;
 
   /** 收起当前点开的气泡（摘掉点外部监听 + 去掉 is-open） */
   private closeOpenBubble(): void {
     if (this.bubbleOutsideCloser) {
       document.removeEventListener('pointerdown', this.bubbleOutsideCloser, true);
       this.bubbleOutsideCloser = null;
+    }
+    if (this.bubbleResizeHandler) {
+      window.removeEventListener('resize', this.bubbleResizeHandler);
+      this.bubbleResizeHandler = null;
     }
     this.openBubble?.removeClass('is-open');
     this.openBubble = null;
@@ -2290,6 +2441,12 @@ export class PDFPatcher {
     this.closeOpenBubble();
     this.openBubble = wrapper;
     wrapper.addClass('is-open');
+    this.positionBubblePopup(wrapper);
+    const onResize = () => {
+      if (this.openBubble === wrapper) this.positionBubblePopup(wrapper);
+    };
+    this.bubbleResizeHandler = onResize;
+    window.addEventListener('resize', onResize);
     const closer = (e: Event) => {
       if (wrapper.contains(e.target as Node)) return;
       this.closeOpenBubble();
@@ -2299,6 +2456,63 @@ export class PDFPatcher {
     window.setTimeout(() => {
       if (this.openBubble === wrapper) document.addEventListener('pointerdown', closer, true);
     }, 0);
+  }
+
+  /**
+   * 把气泡弹卡约束在可见区域内：
+   *   · 右侧放不下（批注靠近页/视口右缘）→ .is-flip-left 翻到图标左侧；
+   *   · 仍超出则整体平移，垂直方向同理，避免被 .pdf-container{overflow:hidden} 裁掉。
+   * 宽度上限同时受视口与容器约束，修复弹卡被压缩成 140px 窄条的问题。
+   */
+  private positionBubblePopup(wrapper: HTMLElement): void {
+    const popup = wrapper.querySelector<HTMLElement>('.fleur-comment-bubble-popup');
+    if (!popup) return;
+    // 先清除上一轮内联修正，回到 CSS 默认位置再计算
+    wrapper.removeClass('is-flip-left');
+    popup.style.transform = '';
+    popup.style.maxWidth = '';
+    popup.style.maxHeight = '';
+    popup.style.overflowY = '';
+
+    const margin = 8;
+    const vw = window.innerWidth;
+    const vh = window.innerHeight;
+    const container = wrapper.closest<HTMLElement>('.pdf-container');
+    const cr = container?.getBoundingClientRect();
+    const minX = Math.max(margin, (cr?.left ?? 0) + margin);
+    const maxX = Math.min(vw - margin, (cr?.right ?? vw) - margin);
+    const minY = Math.max(margin, (cr?.top ?? 0) + margin);
+    const maxY = Math.min(vh - margin, (cr?.bottom ?? vh) - margin);
+    if (maxX - minX < 80 || maxY - minY < 60) return;
+
+    popup.style.maxWidth = `${Math.max(120, Math.min(280, maxX - minX))}px`;
+
+    const icon = wrapper.querySelector<HTMLElement>('.fleur-comment-bubble-icon');
+    const iconRect = (icon ?? wrapper).getBoundingClientRect();
+    let r = popup.getBoundingClientRect();
+    // 右侧溢出且左侧空间更宽裕 → 翻到图标左侧
+    if (r.right > maxX) {
+      const spaceLeft = iconRect.left - minX;
+      const spaceRight = maxX - iconRect.right;
+      if (spaceLeft > spaceRight) {
+        wrapper.addClass('is-flip-left');
+        r = popup.getBoundingClientRect();
+      }
+    }
+    // 仅在确实高于可见区时才启用滚动（平时保持 overflow:visible，箭头才不会被裁掉）
+    const availH = maxY - minY;
+    if (r.height > availH) {
+      popup.style.maxHeight = `${Math.max(60, availH)}px`;
+      popup.style.overflowY = 'auto';
+      r = popup.getBoundingClientRect();
+    }
+    let dx = 0;
+    let dy = 0;
+    if (r.right > maxX) dx -= r.right - maxX;
+    if (r.left + dx < minX) dx += minX - (r.left + dx);
+    if (r.bottom > maxY) dy -= r.bottom - maxY;
+    if (r.top + dy < minY) dy += minY - (r.top + dy);
+    if (dx || dy) popup.style.transform = `translate(${Math.round(dx)}px, ${Math.round(dy)}px)`;
   }
 
   /**
@@ -2385,8 +2599,9 @@ export class PDFPatcher {
       const data = await this.plugin.store.load(file.path);
       const removedIds = data.annotations.filter(a => a.comment === comment).map(a => a.id);
       data.annotations = data.annotations.filter(a => a.comment !== comment);
+      this.plugin.store.markAnnotationsDeleted(data, removedIds);
       await this.plugin.store.save(data);
-      this.recordDeletedAnnIds(removedIds, file.path);
+      this.recordDeletedAnnIds(removedIds);
       void this.plugin.getSidebar()?.refresh(file.path);
     }
     bubble.remove();
@@ -2451,14 +2666,14 @@ export class PDFPatcher {
     try {
       // 面板打开期间 PDF 可能已重渲染：segments 失效时 styleAllPages 会按页内文本重定位
       const styleFn = (el: HTMLElement) => {
-        el.setCssStyles({ background: withAlpha(color, this.plugin.settings.highlightOpacity ?? 100) });
+        el.setCssStyles({ background: withAlpha(color, this.plugin.settings.highlightOpacity ?? DEFAULT_HIGHLIGHT_OPACITY) });
         el.addClass('fleur-highlight');
         el.dataset['annId'] = annId;
         el.dataset['annColor'] = color;
       };
-      let styled = this.styleAllPages(anchor.pages, styleFn);
+      let styled = this.styleAllPages(anchor.pages, styleFn, path);
       if (styled.length === 0) {
-        styled = this.deepFallback(anchor.text, anchor.page, anchor.endPage, styleFn);
+        styled = this.deepFallback(anchor.text, anchor.page, anchor.endPage, styleFn, path);
       }
       const first = styled[0];
       const pageEl = first?.closest<HTMLElement>('.page') ?? null;
@@ -2476,7 +2691,7 @@ export class PDFPatcher {
    * 只动 background，不重建 span —— 缩放/翻页/气泡锚点都不受影响。
    */
   refreshHighlightOpacity(): void {
-    const pct = this.plugin.settings.highlightOpacity ?? 100;
+    const pct = this.plugin.settings.highlightOpacity ?? DEFAULT_HIGHLIGHT_OPACITY;
     document.querySelectorAll<HTMLElement>('.fleur-highlight[data-ann-color]').forEach((el) => {
       el.setCssStyles({ background: withAlpha(safeHexColor(el.dataset['annColor'], '#FFC107'), pct) });
     });
@@ -2587,13 +2802,13 @@ export class PDFPatcher {
    *   - 末页：剩余全部文本
    *   - 页面未渲染（虚拟滚动）时跳过该页，由重试机制兜底
    */
-  private splitAnnotationTextByPage(annText: string, startPage: number, endPage: number): Map<number, string> {
+  private splitAnnotationTextByPage(annText: string, startPage: number, endPage: number, scopeOrPath?: ParentNode | string | null): Map<number, string> {
     const result = new Map<number, string>();
 
     // 收集已渲染页面的全文（规范化 + 去空白）
     const pageInfos: { page: number; text: string }[] = [];
     for (let p = startPage; p <= endPage; p++) {
-      const pageEl = this.findPageByNumber(p);
+      const pageEl = this.findPageByNumber(p, scopeOrPath);
       if (!pageEl) continue;
       const textLayer = pageEl.querySelector('.textLayer') as HTMLElement | null;
       if (!textLayer) continue;
@@ -2888,8 +3103,8 @@ export class PDFPatcher {
   }
 
   /** 滚动到对应页并高亮该页内第 occurrence 处关键词（常驻到下一个动作） */
-  async revealText(pageNum: number, keyword: string, occurrence: number) {
-    const pageEl = this.findPageByNumber(pageNum);
+  async revealText(pageNum: number, keyword: string, occurrence: number, filePath?: string | null) {
+    const pageEl = this.findPageByNumber(pageNum, filePath ?? undefined);
     if (!pageEl) {
       new Notice(`未找到第 ${pageNum} 页`);
       return;
@@ -2922,14 +3137,14 @@ export class PDFPatcher {
   }
 
   /** 侧边栏定位：滚动到标注所在页并高亮标注片段（常驻到下一个动作，与检索定位共用样式与清除逻辑） */
-  async revealAnnotation(ann: Annotation) {
+  async revealAnnotation(ann: Annotation, filePath?: string | null) {
     this.clearSearchFlash();
 
     const startPage = ann.page;
     const endPage = ann.endPage || ann.page;
     const pageEls: HTMLElement[] = [];
     for (let p = startPage; p <= endPage; p++) {
-      const el = this.findPageByNumber(p);
+      const el = this.findPageByNumber(p, filePath ?? undefined);
       if (el) pageEls.push(el);
     }
     if (pageEls.length === 0) {
@@ -2956,13 +3171,13 @@ export class PDFPatcher {
     if (spans.length === 0) {
       const portions: Array<{ page: number; text: string }> = [];
       if (endPage > startPage) {
-        const split = this.splitAnnotationTextByPage(ann.text, startPage, endPage);
+        const split = this.splitAnnotationTextByPage(ann.text, startPage, endPage, filePath ?? undefined);
         for (const [page, text] of split.entries()) portions.push({ page, text });
       } else {
         portions.push({ page: startPage, text: ann.text });
       }
       for (const { page, text } of portions) {
-        const el = page === startPage ? first : this.findPageByNumber(page);
+        const el = page === startPage ? first : this.findPageByNumber(page, filePath ?? undefined);
         const tl = el?.querySelector('.textLayer') as HTMLElement | null;
         if (!el || !tl || (tl.textContent || '').trim().length === 0) continue;
         for (const seg of this._collectByTextMatch(text, tl)) {

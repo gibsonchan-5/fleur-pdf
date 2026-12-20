@@ -84,6 +84,28 @@ export function resolveChatEndpoint(baseUrl: string): string | null {
   return `${url}/chat/completions`;
 }
 
+/** 支持思考模式开关的 DeepSeek 模型（deepseek-flash / deepseek-v4-pro）。 */
+export function isDeepSeekThinkingModel(model: string): boolean {
+  const m = (model || '').trim().toLowerCase();
+  return m === 'deepseek-flash' || m === 'deepseek-v4-pro';
+}
+
+/**
+ * 当前配置是否需要向请求体写入 DeepSeek `thinking` 参数：
+ * 模型支持思考模式，且提供商选的是 DeepSeek 或端点本身就是 DeepSeek 官方域名。
+ */
+export function supportsDeepSeekThinking(provider: string, baseUrl: string, model: string): boolean {
+  if (!isDeepSeekThinkingModel(model)) return false;
+  if (provider === 'deepseek') return true;
+  try {
+    const endpoint = resolveChatEndpoint(baseUrl) ?? baseUrl;
+    const host = new URL(endpoint).hostname.toLowerCase();
+    return host === 'deepseek.com' || host.endsWith('.deepseek.com');
+  } catch {
+    return false;
+  }
+}
+
 // ─────────────────────────────────────────────────────────────
 // SSE 解析（fetch 通道与 Node 通道共用，保证两条链路语义完全一致）
 // ─────────────────────────────────────────────────────────────
