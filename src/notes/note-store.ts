@@ -5,8 +5,9 @@
 //   · 旧版用的是「非字母数字一律 → _」的有损键，中文等长书名会撞成同一份文件
 //     （便签串书）；新键改为 djb2+FNV-1a 的 64 位哈希，旧的按 `file` 字段
 //     精确匹配做一次性迁移（见 load）。
-//   · 刻意不放 vault（区别于 ink sidecar）：便签是低频写、小体量的用户笔记附件，
-//     跟 data.json 一样随配置目录走即可，不需要跨设备实时同步语义。
+//   · 本 sidecar 刻意留在插件配置目录（本机运行时真相）；跨设备同步由
+//     notes/note-sync.ts 维护的 vault 内可见副本（FleurPDF/data/notes/）负责，
+//     开启 noteCrossDeviceSync 后 read-merge-write，删除走 tombstones 墓碑。
 //
 // 坐标系（与 ink 笔迹不同，这里选「缩放 100% 时的页内 CSS 像素」）：
 //   x/y = 便签左上角相对 .page 元素左上角，w/h = 便签宽高；全部按 scale=1 记。
@@ -16,6 +17,7 @@
 //   局限（pdf.js 旋转会改变页盒本身），已知限制、不为此复杂化。
 
 import { App, normalizePath } from 'obsidian';
+import { sanitizeTombstoneMap } from '../sanitize';
 
 /** 一张便签。 */
 export interface PDFNote {
@@ -30,6 +32,8 @@ export interface PDFNote {
   h: number;
   text: string;
   createdAt: number;
+  /** 最近修改时刻 ms（内容/位置/尺寸/折叠改动时刷新；旧数据缺省）。同步冲突按它后写者胜。 */
+  updatedAt?: number;
   /** 折叠态：收成顶栏一条（摘要 = 首行），展开尺寸仍是 w/h。缺省 = 展开。 */
   collapsed?: boolean;
 }
@@ -39,6 +43,8 @@ export interface NotesData {
   notes: PDFNote[];
   /** 上次导出的 md 笔记在 vault 内的路径（'' = 从未导出）。二次导出按它识别覆盖。 */
   exportPath: string;
+  /** 删除墓碑：便签 id → 删除时刻 ms（阻止对端同步复活；就地保留、不 GC）。 */
+  tombstones?: Record<string, number>;
 }
 
 export const NOTE_DEFAULT_W = 220;
@@ -67,7 +73,7 @@ export function sanitizeNotes(raw: unknown): PDFNote[] {
   const out: PDFNote[] = [];
   for (const n of raw) {
     if (!n || typeof n !== 'object') continue;
-    const { id, page, x, y, w, h, text, createdAt, collapsed } = n as Record<string, unknown>;
+    const { id, page, x, y, w, h, text, createdAt, updatedAt, collapsed } = n as Record<string, unknown>;
     if (typeof id !== 'string' || !id) continue;
     if (typeof page !== 'number' || !(page >= 1)) continue;
     if (typeof x !== 'number' || !Number.isFinite(x)) continue;
@@ -81,6 +87,7 @@ export function sanitizeNotes(raw: unknown): PDFNote[] {
       h: Math.max(NOTE_MIN_H, finite(h, NOTE_DEFAULT_H)),
       text: typeof text === 'string' ? text : '',
       createdAt: finite(createdAt, 0),
+      ...(typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? { updatedAt } : {}),
       // 只认 true，其余（缺省/坏值）一律展开态 —— 旧数据零迁移
       ...(collapsed === true ? { collapsed: true } : {}),
     });
@@ -148,6 +155,7 @@ export class NoteStore {
       return {
         notes: sanitizeNotes(parsed.notes),
         exportPath: typeof parsed.exportPath === 'string' ? parsed.exportPath : '',
+        tombstones: sanitizeTombstoneMap(parsed.tombstones),
       };
     } catch {
       return null;
@@ -159,12 +167,12 @@ export class NoteStore {
     const adapter = this.app.vault.adapter;
     const own = await this.readOwned(this.pathFor(pdfPath), pdfPath);
     if (own) return own;
-    if (await adapter.exists(this.pathFor(pdfPath))) return { notes: [], exportPath: '' };
+    if (await adapter.exists(this.pathFor(pdfPath))) return { notes: [], exportPath: '', tombstones: {} };
 
     // 一次性迁移：只认领归属精确匹配的旧键文件；撞键共享的旧文件不认领、不删除
     const legacyPath = this.legacyPathFor(pdfPath);
     const legacy = await this.readOwned(legacyPath, pdfPath);
-    if (!legacy) return { notes: [], exportPath: '' };
+    if (!legacy) return { notes: [], exportPath: '', tombstones: {} };
     try {
       if (!(await adapter.exists(this.baseDir))) await adapter.mkdir(this.baseDir);
       await adapter.write(this.pathFor(pdfPath), JSON.stringify({
@@ -173,6 +181,7 @@ export class NoteStore {
         updated: Date.now(),
         notes: legacy.notes,
         exportPath: legacy.exportPath,
+        tombstones: legacy.tombstones ?? {},
       }));
       await adapter.remove(legacyPath);
       console.debug('[FleurPDF] 便签 sidecar 已迁移到新键');
@@ -182,9 +191,11 @@ export class NoteStore {
     return legacy;
   }
 
-  /** 覆盖写入；便签全删且没有导出记录时直接删文件（不留空壳）。 */
+  /** 覆盖写入；便签全删且没有导出记录/墓碑时直接删文件（不留空壳）。 */
   async save(pdfPath: string, data: NotesData): Promise<void> {
-    if (!data.notes.length && !data.exportPath) {
+    const tombstones = sanitizeTombstoneMap(data.tombstones);
+    const hasTombstones = Object.keys(tombstones).length > 0;
+    if (!data.notes.length && !data.exportPath && !hasTombstones) {
       await this.remove(pdfPath);
       return;
     }
@@ -197,6 +208,7 @@ export class NoteStore {
       updated: Date.now(),
       notes: data.notes,
       exportPath: data.exportPath,
+      tombstones,
     };
     await this.app.vault.adapter.write(this.pathFor(pdfPath), JSON.stringify(payload));
   }
@@ -261,6 +273,7 @@ export class NoteStore {
           updated: Date.now(),
           notes: sanitizeNotes(parsed.notes),
           exportPath: typeof parsed.exportPath === 'string' ? parsed.exportPath : '',
+          tombstones: sanitizeTombstoneMap((parsed as { tombstones?: unknown }).tombstones),
         };
         await adapter.write(target, JSON.stringify(payload));
         await adapter.remove(full);

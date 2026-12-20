@@ -25,6 +25,7 @@ import { InkDebugRecorder } from './mobile/ink-debug';
 import { installInkStyles, removeInkStyles } from './mobile/ink-styles';
 import { NoteLayer } from './notes/note-layer';
 import { NoteUI } from './notes/note-ui';
+import { NoteSync } from './notes/note-sync';
 import { getFleurDictBridge, queryMeaning, type FleurDictBridge } from './dict-bridge';
 import { WordbookSync, type WordbookTombstone } from './wordbook-sync';
 
@@ -46,6 +47,9 @@ export default class FleurPDFPlugin extends Plugin {
 
   /** 文本批注跨设备同步（annCrossDeviceSync 开关，默认关；详见 annotation-sync.ts） */
   annSync = new AnnotationSync(this.app, () => this.settings.annCrossDeviceSync === true);
+
+  /** 便签跨设备同步（noteCrossDeviceSync 开关，默认关；详见 notes/note-sync.ts） */
+  noteSync = new NoteSync(this.app, () => this.settings.noteCrossDeviceSync === true);
 
   /** 移动端手写批注：内置墨迹引擎的接入层。桌面端也会构造，但不会激活。 */
   inkEngine: InkEngine;
@@ -163,6 +167,25 @@ export default class FleurPDFPlugin extends Plugin {
     new Notice(`批注同步完成：当前 ${merged.annotations.length} 条批注`, 2500);
   }
 
+  /**
+   * 立即同步当前 PDF 的便签（设置开关与命令共用）：
+   * 打开的书若尚未对齐先 sync，再拉取合并并在有变化时重绘。开关关闭时等价于重新读取。
+   */
+  async syncActivePdfNotes(): Promise<void> {
+    const file = this.app.workspace.getActiveFile();
+    if (!file || file.extension !== 'pdf') {
+      new Notice('当前活动文件不是 PDF');
+      return;
+    }
+    if (this.settings.notesEnabled !== true) {
+      new Notice('请先在设置中开启 PDF 页面便签');
+      return;
+    }
+    if (this.noteLayer.currentPdfPath !== file.path) await this.noteLayer.sync();
+    await this.noteLayer.syncNow();
+    new Notice(`便签同步完成：当前 ${this.noteLayer.currentNotes.length} 条便签`, 2500);
+  }
+
   async onload() {
     await this.loadSettings();
     this.applyBubbleVisibility();
@@ -270,6 +293,12 @@ export default class FleurPDFPlugin extends Plugin {
     });
 
     this.addCommand({
+      id: 'sync-notes',
+      name: '同步便签（跨设备拉取 / 推送）',
+      callback: () => { void this.syncActivePdfNotes(); }
+    });
+
+    this.addCommand({
       id: 'diagnose-pdf',
       name: '诊断当前 PDF 结构',
       callback: () => { this.patcher.diagnose(); }
@@ -340,6 +369,31 @@ export default class FleurPDFPlugin extends Plugin {
     };
     this.registerEvent(this.app.vault.on('modify', annSyncWatch));
     this.registerEvent(this.app.vault.on('create', annSyncWatch));
+
+    // ── 便签跨设备同步（快通道）：vault 内 FleurPDF/data/notes/ 副本被同步拉回时，
+    // 去抖后对当前正在看的 PDF 拉取合并并重绘（后台书不动 DOM，打开时自然再合并）。──
+    let noteSyncWatchTimer: number | null = null;
+    const pendingNoteSyncPaths = new Set<string>();
+    const noteSyncWatch = (f: { path?: string } | null) => {
+      const p = f?.path;
+      if (typeof p !== 'string' || !this.noteSync.isSyncFile(p)) return;
+      pendingNoteSyncPaths.add(p);
+      if (noteSyncWatchTimer) window.clearTimeout(noteSyncWatchTimer);
+      noteSyncWatchTimer = window.setTimeout(() => {
+        noteSyncWatchTimer = null;
+        const batch = Array.from(pendingNoteSyncPaths);
+        pendingNoteSyncPaths.clear();
+        void (async () => {
+          for (const syncPath of batch) {
+            const pdfPath = await this.noteSync.pdfPathOfSyncFile(syncPath);
+            if (!pdfPath) continue;
+            await this.noteLayer.handleExternalSyncChange(pdfPath);
+          }
+        })().catch(() => console.warn('[FleurPDF note-sync] 副本事件合并失败（不影响本地便签）'));
+      }, 800);
+    };
+    this.registerEvent(this.app.vault.on('modify', noteSyncWatch));
+    this.registerEvent(this.app.vault.on('create', noteSyncWatch));
 
     // 默认打开侧边栏
     // 问题根因：onLayoutReady 后 Obsidian 可能还在异步恢复工作区状态，

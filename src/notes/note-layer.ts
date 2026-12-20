@@ -25,8 +25,10 @@ import {
   NOTE_MIN_H,
   NOTE_MIN_W,
   NoteStore,
+  type NotesData,
   type PDFNote,
 } from './note-store';
+import { notesContentKey } from './note-sync';
 
 /** 一页的覆盖层记录。 */
 interface PageSurface {
@@ -46,6 +48,10 @@ export class NoteLayer {
   private store: NoteStore;
   private notes: PDFNote[] = [];
   private exportPath = '';
+  /** 删除墓碑（跨设备同步防复活）：便签 id → 删除时刻 ms，随 sidecar 与同步副本持久化。 */
+  private tombstones: Record<string, number> = {};
+  /** 正在编辑便签时收到远端同步变更：延迟到 blur 落盘后再合并，避免打断输入。 */
+  private pendingExternalMerge = false;
   private pdfPath: string | null = null;
   /** pdf.js 真 viewer 的渲染根（.pdfViewer 容器）。 */
   private root: HTMLElement | null = null;
@@ -127,10 +133,17 @@ export class NoteLayer {
       return;
     }
     if (this.pdfPath !== handle.filePath) {
-      const data = await this.store.load(handle.filePath);
+      let data: NotesData;
+      try {
+        // 跨设备同步开启时 pull-merge 同步副本（关闭时原样返回本地 sidecar 数据）
+        data = await this.plugin.noteSync.pullMerge(handle.filePath, this.store);
+      } catch {
+        data = await this.store.load(handle.filePath);
+      }
       this.pdfPath = handle.filePath;
       this.notes = data.notes;
       this.exportPath = data.exportPath;
+      this.tombstones = data.tombstones ?? {};
     }
     if (this.root !== root) {
       this.detachSurfaces();
@@ -167,6 +180,72 @@ export class NoteLayer {
 
   private detachSurfaces(): void {
     for (const n of Array.from(this.surfaces.keys())) this.unmountSurface(n);
+  }
+
+  /* ------------------------------ 跨设备同步入口 ------------------------------ */
+
+  private snapshot(): NotesData {
+    return { notes: this.notes, exportPath: this.exportPath, tombstones: this.tombstones };
+  }
+
+  /** 焦点是否落在便签正文输入框（编辑中不重绘，避免打断输入与丢焦点）。 */
+  private isEditingNote(): boolean {
+    const doc = this.root?.ownerDocument ?? document;
+    const ae = doc.activeElement;
+    return !!ae && typeof (ae as HTMLElement).closest === 'function' && !!(ae as HTMLElement).closest('.fleur-pdf-note-text');
+  }
+
+  /** 采纳合并结果；返回内容是否确实变化（按规范指纹，数组顺序差异不算）。 */
+  private adopt(data: NotesData): boolean {
+    if (notesContentKey(data) === notesContentKey(this.snapshot())) return false;
+    this.notes = data.notes;
+    this.exportPath = data.exportPath;
+    this.tombstones = data.tombstones ?? {};
+    return true;
+  }
+
+  /** 重建所有已挂载页面的便签 DOM（数据被远端合并改变后调用）。 */
+  private rerenderAll(): void {
+    for (const page of Array.from(this.surfaces.keys())) this.renderPage(page);
+  }
+
+  /**
+   * 对当前 PDF 立即拉取合并（设置页开启同步 / 手动命令 / 远端副本变更）。
+   * 合并结果与当前不同则整页重绘；正在输入便签时延迟到 blur 后的落盘流程。
+   */
+  async syncNow(): Promise<void> {
+    if (!this.enabled) return;
+    if (!this.pdfPath || !this.root) {
+      await this.sync();
+      return;
+    }
+    if (this.isEditingNote()) {
+      this.pendingExternalMerge = true;
+      return;
+    }
+    const path = this.pdfPath;
+    let data: NotesData;
+    try {
+      data = await this.plugin.noteSync.pullMerge(path, this.store);
+    } catch {
+      return;
+    }
+    if (this.pdfPath !== path) return;
+    if (this.adopt(data)) {
+      this.rerenderAll();
+      this.scheduleReconcile();
+    }
+  }
+
+  /** vault 内某本 PDF 的便签同步副本发生变化（对端同步到达）：当前正在看的书才拉取合并。 */
+  async handleExternalSyncChange(pdfPath: string): Promise<void> {
+    if (!this.enabled) return;
+    if (!this.pdfPath || this.pdfPath !== pdfPath) return;
+    if (this.isEditingNote()) {
+      this.pendingExternalMerge = true;
+      return;
+    }
+    await this.syncNow();
   }
 
   /* ------------------------------ reconcile ------------------------------ */
@@ -341,8 +420,17 @@ export class NoteLayer {
     ta.value = note.text;
     ta.addEventListener('input', () => {
       note.text = ta.value;
+      note.updatedAt = Date.now();
     });
-    ta.addEventListener('blur', () => void this.persist());
+    ta.addEventListener('blur', () => {
+      void (async () => {
+        await this.persist();
+        if (this.pendingExternalMerge) {
+          this.pendingExternalMerge = false;
+          await this.syncNow();
+        }
+      })();
+    });
     // 输入期间左右键归光标：Obsidian PDF 视图的翻页守卫漏了 TEXTAREA，
     // 焦点进来时压入自己的 Scope（返回 true，不 preventDefault），离开即归还。
     ta.addEventListener('focus', () => this.keyGuard.acquire());
@@ -368,6 +456,7 @@ export class NoteLayer {
   /** 折叠 / 展开：换类 + 换箭头 + 刷摘要 + 重算几何 + 落盘。 */
   private toggleFold(note: PDFNote, el: HTMLElement): void {
     note.collapsed = note.collapsed !== true;
+    note.updatedAt = Date.now();
     const folded = note.collapsed === true;
     el.toggleClass('is-collapsed', folded);
     const fold = el.querySelector<HTMLElement>('.fleur-pdf-note-fold');
@@ -429,6 +518,7 @@ export class NoteLayer {
         moved = true;
         note.x = Math.max(0, Math.min(ox + (ev.clientX - sx) / scale, Math.max(0, pageW - effW)));
         note.y = Math.max(0, Math.min(oy + (ev.clientY - sy) / scale, Math.max(0, pageH - effH)));
+        note.updatedAt = Date.now();
         this.applyGeometry(note, el, this.scaleFor(note.page));
       };
       const onUp = () => {
@@ -466,6 +556,7 @@ export class NoteLayer {
         moved = true;
         note.w = Math.max(NOTE_MIN_W, Math.min(ow + (ev.clientX - sx) / scale, Math.max(NOTE_MIN_W, pageW - note.x)));
         note.h = Math.max(NOTE_MIN_H, Math.min(oh + (ev.clientY - sy) / scale, Math.max(NOTE_MIN_H, pageH - note.y)));
+        note.updatedAt = Date.now();
         this.applyGeometry(note, el, this.scaleFor(note.page));
       };
       const onUp = () => {
@@ -486,6 +577,9 @@ export class NoteLayer {
   private removeNote(id: string): void {
     const note = this.notes.find((n) => n.id === id);
     if (!note) return;
+    // 墓碑时刻必须晚于该便签最近一次修改（删除永远胜出），并随同一次落盘写入
+    const stamp = typeof note.updatedAt === 'number' && Number.isFinite(note.updatedAt) ? note.updatedAt : note.createdAt;
+    this.tombstones[id] = Math.max(Date.now(), (Number.isFinite(stamp) ? stamp : 0) + 1);
     this.notes = this.notes.filter((n) => n.id !== id);
     this.surfaces.get(note.page)?.notes.get(id)?.remove();
     this.surfaces.get(note.page)?.notes.delete(id);
@@ -591,6 +685,7 @@ export class NoteLayer {
     }
     const cx = area ? area.x + area.w / 2 : pageW / 2;
     const cy = area ? area.y + area.h / 2 : pageH / 2;
+    const now = Date.now();
     const note: PDFNote = {
       id: mintNoteId(),
       page,
@@ -600,7 +695,8 @@ export class NoteLayer {
       w: NOTE_DEFAULT_W,
       h: NOTE_DEFAULT_H,
       text: '',
-      createdAt: Date.now(),
+      createdAt: now,
+      updatedAt: now,
     };
     this.notes.push(note);
     this.renderPage(page);
@@ -638,9 +734,19 @@ export class NoteLayer {
   /* ------------------------------ 落盘 ------------------------------ */
 
   private async persist(): Promise<void> {
-    if (!this.pdfPath) return;
+    const pdfPath = this.pdfPath;
+    if (!pdfPath) return;
     try {
-      await this.store.save(this.pdfPath, { notes: this.notes, exportPath: this.exportPath });
+      await this.store.save(pdfPath, this.snapshot());
+      if (this.plugin.settings.noteCrossDeviceSync !== true) return;
+      // 跨设备同步：read-merge-write 推写副本，并把对端新增 / 删除一并收编
+      const merged = await this.plugin.noteSync.pushSyncFile(pdfPath, this.snapshot());
+      if (this.pdfPath !== pdfPath) return;
+      if (this.adopt(merged)) {
+        await this.store.save(pdfPath, merged);
+        this.rerenderAll();
+        this.scheduleReconcile();
+      }
     } catch (err) {
       // 写盘失败不打断使用（下次改动会再试）；真机排查看控制台
       console.warn('[FleurPDF Notes] 落盘失败:', err);

@@ -217,6 +217,12 @@ export interface FleurSettings {
   noteOpacity?: number;
   /** 便签字号（px）。缺省 = 15（真机反馈 13 偏小）。 */
   noteFontSize?: number;
+  /**
+   * 便签跨设备同步（默认关）。开启后每本有便签的 PDF 会在 vault 内生成一份可见副本
+   * （FleurPDF/data/notes/），随 Remotely Save / iCloud 等同步到其他设备；
+   * 双向合并，编辑冲突按修改时刻后写者胜，删除走墓碑不会复活。需在每台设备上分别开启。
+   */
+  noteCrossDeviceSync?: boolean;
 
   /** 隐藏左侧栏的 FleurPDF 图标（全局生效，桌面端与移动端同一条规则）。 */
   hideRibbonIcon?: boolean;
@@ -276,6 +282,7 @@ export const DEFAULT_SETTINGS: FleurSettings = {
   noteColor: '#fef3a6',
   noteOpacity: 100,
   noteFontSize: 15,
+  noteCrossDeviceSync: false,
   hideRibbonIcon: false,
   dictSource: 'youdao',
   dictSyncWordbook: true,
@@ -920,6 +927,24 @@ export class FleurSettingTab extends PluginSettingTab {
           this.plugin.settings.notesEnabled = value;
           await this.plugin.saveSettings();
           this.plugin.applyNotesMode();
+        }));
+
+    // 便签跨设备同步：开启后立即对当前 PDF 拉取合并一次（让旧便签马上到位）。
+    new Setting(containerEl)
+      .setName('便签跨设备同步')
+      .setDesc(
+        '开启后，每本有便签的 PDF 会在 vault 内生成一份可见副本（FleurPDF/data/notes/），'
+        + '随 Remotely Save / iCloud 等同步到其他设备；双向合并，编辑冲突按修改时刻后写者胜，'
+        + '删除走墓碑不会复活，需在每台设备上分别开启（并先开启「PDF 页面便签」）。'
+        + '同步时机：打开 PDF、每次便签落盘（编辑完成 / 拖动 / 缩放 / 删除）、检测到副本变更，'
+        + '也可用命令「同步便签」手动触发。',
+      )
+      .addToggle(toggle => toggle
+        .setValue(this.plugin.settings.noteCrossDeviceSync === true)
+        .onChange(async (value) => {
+          this.plugin.settings.noteCrossDeviceSync = value;
+          await this.plugin.saveSettings();
+          if (value) void this.plugin.syncActivePdfNotes();
         }));
 
     new Setting(containerEl)
