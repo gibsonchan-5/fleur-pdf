@@ -29,6 +29,7 @@ import {
   type PDFNote,
 } from './note-store';
 import { notesContentKey } from './note-sync';
+import { noteInteractionYieldsToInk } from './note-touch';
 
 /** 一页的覆盖层记录。 */
 interface PageSurface {
@@ -431,7 +432,8 @@ export class NoteLayer {
     fold.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (this.yieldsToInk((e as PointerEvent).pointerType)) return;
+      // 折叠/删除按钮是显式控件：手写模式下手指点按也必须生效（见 note-touch.ts）
+      if (this.yieldsToInk((e as PointerEvent).pointerType, e.target)) return;
       this.toggleFold(note, el);
     });
     const del = bar.createDiv('fleur-pdf-note-del fleur-pdf-ink-switch-btn');
@@ -440,7 +442,7 @@ export class NoteLayer {
     del.addEventListener('click', (e) => {
       e.preventDefault();
       e.stopPropagation();
-      if (this.yieldsToInk((e as PointerEvent).pointerType)) return;
+      if (this.yieldsToInk((e as PointerEvent).pointerType, e.target)) return;
       this.removeNote(note.id);
     });
 
@@ -509,10 +511,13 @@ export class NoteLayer {
    * 手写模式下便签对非鼠标指针让位（overlay-engine.surfaceOfEvent 会把
    * pen/touch 放行给书写/滚动）：这里同步不吞事件、不进拖拽/缩放/点击流程，
    * 保证笔迹能穿过便签落墨、便签不会被笔尖误拖误删。鼠标不受影响。
+   * 例外：折叠 / 删除按钮是显式控件，手指点按必须放行（传 target 判定）。
    */
-  private yieldsToInk(pointerType: string | undefined): boolean {
-    return (
-      document.body.classList.contains('fleur-pdf-ink-active') && pointerType !== 'mouse'
+  private yieldsToInk(pointerType: string | undefined, target?: EventTarget | null): boolean {
+    return noteInteractionYieldsToInk(
+      document.body.classList.contains('fleur-pdf-ink-active'),
+      pointerType,
+      target,
     );
   }
 

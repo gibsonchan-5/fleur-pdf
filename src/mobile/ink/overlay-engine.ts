@@ -32,6 +32,7 @@
 // mobile-ink 的生产做法，照用。
 
 import type { App } from 'obsidian';
+import { isNoteTouchControl } from '../../notes/note-touch';
 import {
 	addStrokeGap,
 	hasGapBefore,
@@ -1375,6 +1376,10 @@ export class InkOverlayEngine {
 			//（部分设备上报 0 表示未知尺寸，此时不猜，放行走正常路径）。
 			const contact = Math.max(e.width ?? 0, e.height ?? 0);
 			if (contact > 0 && contact > PALM_CONTACT_MAX_PX) return;
+			// 便签的折叠 / 删除按钮是显式控件：手指轻点必须交给原生 click，
+			// 不能启动滚动手势吞掉（否则移动端手写模式下折叠便签永远展不开）。
+			// 控件以外的便签区域仍按手指滚动 / 笔迹穿透处理。
+			if (isNoteTouchControl(e.target)) return;
 			// 页外空白 / 页间空隙里起手指滑：不落墨，但滚动要照常接管 ——
 			// ink 模式下容器 touch-action 已是 none，原生滚不起来，须由引擎驱动。
 			const sf = this.surfaceOfEvent(e) ?? this.nearestSurface(e.clientX, e.clientY);

@@ -4878,3 +4878,17 @@ body.fleur-pdf-mobile .fleur-pdf-note-tools .fleur-pdf-ink-switch-btn svg {
   height: 12px;
   flex: 0 0 auto;
 }
+
+/* 手写模式下便签的折叠 / 删除按钮是手指可点控件（见 notes/note-touch.ts）：
+   用伪元素把命中区向四周扩 4px（约 28px），图标与布局尺寸不变；
+   否则 20px 的小箭头在平板上很难点中。 */
+body.fleur-pdf-mobile.fleur-pdf-ink-active .fleur-pdf-note-fold,
+body.fleur-pdf-mobile.fleur-pdf-ink-active .fleur-pdf-note-del {
+  position: relative;
+}
+body.fleur-pdf-mobile.fleur-pdf-ink-active .fleur-pdf-note-fold::after,
+body.fleur-pdf-mobile.fleur-pdf-ink-active .fleur-pdf-note-del::after {
+  content: '';
+  position: absolute;
+  inset: -4px;
+}
