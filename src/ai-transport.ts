@@ -169,7 +169,7 @@ export function invalidateProxyCache(): void {
 }
 
 /**
- * 探测系统代理，返回形如 `http://127.0.0.1:7897` 的地址；未配置代理时返回 null。
+ * 探测系统代理，返回形如 `http://127.0.0.1:8080` 的地址；未配置代理时返回 null。
  *
  * 注意：这里探测的是**系统级**代理（Obsidian 渲染进程跟随的那一套），
  * 与浏览器代理扩展无关。只支持 http/https 代理；SOCKS 代理无法用 CONNECT 隧道对接，返回 null。
@@ -242,7 +242,7 @@ async function detectProxyWindows(): Promise<string | null> {
   if (!m) return null;
 
   const spec = m[1].trim();
-  // 形如 "127.0.0.1:7897" 或 "http=127.0.0.1:7897;https=127.0.0.1:7898"
+  // 形如 "127.0.0.1:8080" 或 "http=127.0.0.1:8080;https=127.0.0.1:8081"
   if (!spec.includes('=')) return normalizeProxyUrl(spec);
   const parts = spec.split(';').map((s) => s.trim()).filter(Boolean);
   const find = (proto: string) => parts.find((p) => p.toLowerCase().startsWith(`${proto}=`))?.split('=')[1];
@@ -308,7 +308,7 @@ export interface NodeChatRequest {
   url: string;
   headers: Record<string, string>;
   body: string;
-  /** 形如 http://127.0.0.1:7897；为空表示直连 */
+  /** 形如 http://127.0.0.1:8080；为空表示直连 */
   proxy?: string | null;
   signal?: AbortSignal;
   onChunk: (text: string) => void;
