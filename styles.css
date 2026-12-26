@@ -4990,3 +4990,141 @@ body.fleur-pdf-mobile.fleur-pdf-ink-active .fleur-pdf-note-del::after {
   position: absolute;
   inset: -4px;
 }
+
+/* ============================================================
+   阅读全屏（PDF 工具栏右侧按钮；移动端沉浸 / 桌面专注）
+   ------------------------------------------------------------
+   与 FleurEPUB 的阅读全屏同语义：纯 CSS 隐藏宿主 chrome + 固定/收起，
+   不是系统 Fullscreen API；body 类只在全屏期间挂载，切走 / 卸载即撤除。
+   ============================================================ */
+
+/* 全屏按钮（PDF 工具栏右侧 slot，桌面 26px 图标钮，移动端 36px 触控目标） */
+.fleur-pdf-fs-btn {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: var(--radius-s, 4px);
+  color: var(--text-muted);
+  cursor: pointer;
+  -webkit-tap-highlight-color: transparent;
+}
+.fleur-pdf-fs-btn:hover {
+  background-color: var(--background-modifier-hover);
+  color: var(--text-normal);
+}
+.fleur-pdf-fs-btn.is-active {
+  color: var(--interactive-accent);
+}
+.fleur-pdf-fs-btn .svg-icon {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  color: currentColor;
+}
+.fleur-pdf-fs-btn.is-hidden {
+  display: none !important;
+}
+body.is-mobile .fleur-pdf-fs-btn,
+body.fleur-pdf-native-mobile .fleur-pdf-fs-btn {
+  width: 36px;
+  height: 36px;
+}
+body.is-mobile .fleur-pdf-fs-btn .svg-icon,
+body.fleur-pdf-native-mobile .fleur-pdf-fs-btn .svg-icon {
+  width: 18px;
+  height: 18px;
+}
+
+/* 兜底：PDF 工具栏未渲染时退化为当前 PDF 窗格内右下角悬浮钮（手写胶囊在其上方 96px） */
+.fleur-pdf-fs-btn.is-fab {
+  position: absolute;
+  right: 12px;
+  bottom: 12px;
+  z-index: 31;
+  width: 38px;
+  height: 38px;
+  border-radius: 999px;
+  background: var(--background-secondary);
+  border: 1px solid var(--background-modifier-border);
+  box-shadow: 0 2px 10px rgba(0, 0, 0, 0.12);
+}
+body.is-mobile .fleur-pdf-fs-btn.is-fab,
+body.fleur-pdf-native-mobile .fleur-pdf-fs-btn.is-fab {
+  width: 42px;
+  height: 42px;
+}
+
+/* ── 桌面专注全屏：隐藏宿主 chrome（侧栏开合走 workspace API，见 fullscreen.ts） ── */
+body.fleur-pdf-focus .workspace-ribbon,
+body.fleur-pdf-focus .status-bar {
+  display: none !important;
+}
+body.fleur-pdf-focus .workspace-split.mod-root .workspace-tabs > .workspace-tab-header-container {
+  display: none !important;
+}
+body.fleur-pdf-focus .workspace-leaf.fleur-pdf-fs-leaf .view-header {
+  display: none !important;
+}
+/* view-header 隐藏后 view-content 的 calc(100% - header-height) 会留出一条空带 */
+body.fleur-pdf-focus .workspace-leaf.fleur-pdf-fs-leaf .view-content {
+  height: 100% !important;
+  padding: 0 !important;
+}
+
+/* macOS 隐藏标题栏：标签栏隐藏后由 PDF 工具栏承担拖窗（左侧红绿灯留 78px 拖动带） */
+body.fleur-pdf-focus.mod-macos.is-hidden-frameless:not(.is-fullscreen)
+  .workspace-leaf.fleur-pdf-fs-leaf .pdf-toolbar {
+  -webkit-app-region: drag;
+  padding-left: 78px;
+}
+body.fleur-pdf-focus.mod-macos.is-hidden-frameless:not(.is-fullscreen)
+  .workspace-leaf.fleur-pdf-fs-leaf .pdf-toolbar .clickable-icon,
+body.fleur-pdf-focus.mod-macos.is-hidden-frameless:not(.is-fullscreen)
+  .workspace-leaf.fleur-pdf-fs-leaf .pdf-toolbar button,
+body.fleur-pdf-focus.mod-macos.is-hidden-frameless:not(.is-fullscreen)
+  .workspace-leaf.fleur-pdf-fs-leaf .pdf-toolbar input,
+body.fleur-pdf-focus.mod-macos.is-hidden-frameless:not(.is-fullscreen)
+  .workspace-leaf.fleur-pdf-fs-leaf .pdf-toolbar .fleur-pdf-fs-btn {
+  -webkit-app-region: no-drag;
+}
+
+/* ── 移动端沉浸全屏：隐藏宿主导航/头部，把当前 PDF 窗格 fixed 铺满视口 ── */
+body.fleur-pdf-immersive .mobile-tab-header,
+body.fleur-pdf-immersive .mobile-navbar,
+body.fleur-pdf-immersive .mobile-toolbar,
+body.fleur-pdf-immersive .status-bar,
+body.fleur-pdf-immersive .view-header {
+  display: none !important;
+}
+body.fleur-pdf-immersive .workspace-leaf.fleur-pdf-fs-leaf {
+  position: fixed !important;
+  inset: 0 !important;
+  width: auto !important;
+  height: auto !important;
+  max-width: none !important;
+  margin: 0 !important;
+  padding: 0 !important;
+  z-index: 999;
+  background: var(--background-primary);
+  border-radius: 0 !important;
+}
+/* 宿主 mobile 视图容器会给根元素留内边距/安全区：这里统一归零后按安全区补四边 */
+body.fleur-pdf-immersive .workspace-leaf.fleur-pdf-fs-leaf > .workspace-leaf-content {
+  box-sizing: border-box !important;
+  width: 100% !important;
+  height: 100% !important;
+  max-width: none !important;
+  margin: 0 !important;
+  padding: env(safe-area-inset-top, 0px) env(safe-area-inset-right, 0px)
+    env(safe-area-inset-bottom, 0px) env(safe-area-inset-left, 0px) !important;
+  border-radius: 0 !important;
+}
+body.fleur-pdf-immersive .workspace-leaf.fleur-pdf-fs-leaf .view-content {
+  width: 100% !important;
+  height: 100% !important;
+  padding: 0 !important;
+}

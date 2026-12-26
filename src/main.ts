@@ -25,6 +25,7 @@ import { InkDebugRecorder } from './mobile/ink-debug';
 import { installInkStyles, removeInkStyles } from './mobile/ink-styles';
 import { NoteLayer } from './notes/note-layer';
 import { NoteUI } from './notes/note-ui';
+import { ReaderFullscreen } from './fullscreen';
 import { NoteSync } from './notes/note-sync';
 import { getFleurDictBridge, queryMeaning, type FleurDictBridge } from './dict-bridge';
 import { WordbookSync, type WordbookTombstone } from './wordbook-sync';
@@ -65,6 +66,8 @@ export default class FleurPDFPlugin extends Plugin {
    */
   noteLayer: NoteLayer;
   noteUI: NoteUI;
+  /** 阅读全屏控制器（移动端沉浸 / 桌面专注共用；会话级状态，不落盘）。 */
+  fullscreen: ReaderFullscreen | null = null;
 
   /** 本地 OCR（tesseract.js 懒加载）：截图取字的离线通道。 */
   ocr = new OcrEngine(this);
@@ -215,6 +218,10 @@ export default class FleurPDFPlugin extends Plugin {
     this.noteUI = new NoteUI(this, this.noteLayer);
     await this.noteLayer.migrateLegacySidecars().catch(() => 0);
 
+    // 阅读全屏（PDF 工具栏右侧按钮 + 命令）：桌面 / 移动端共用控制器
+    this.fullscreen = new ReaderFullscreen(this);
+    this.fullscreen.mount();
+
     this.registerView(VIEW_TYPE_SIDEBAR, (leaf) => {
       return new SidebarView(leaf, this);
     });
@@ -228,6 +235,12 @@ export default class FleurPDFPlugin extends Plugin {
       id: 'open-sidebar',
       name: '打开批注侧边栏',
       callback: () => { void this.activateSidebar(); }
+    });
+
+    this.addCommand({
+      id: 'toggle-reader-fullscreen',
+      name: '切换阅读全屏',
+      callback: () => { this.fullscreen?.toggle(); }
     });
 
     // 手写批注相关命令只在移动端 UI 生效时（真机，或桌面开启手写批注）注册 ——
@@ -449,6 +462,8 @@ export default class FleurPDFPlugin extends Plugin {
   }
 
   onunload() {
+    this.fullscreen?.unmount();
+    this.fullscreen = null;
     this.patcher?.uninstall();
     this.inkUI?.unmount();
     this.inkUI = null;
