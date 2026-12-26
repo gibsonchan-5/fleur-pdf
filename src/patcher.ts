@@ -255,6 +255,8 @@ export class PDFPatcher {
   /** 面板请求的代际号：让 await 期间被超越的旧请求自行作废（见 showContextMenu）。 */
   private contextMenuEpoch = 0;
   private commentBubbles: CommentBubble[] = [];
+  /** 文本批注弹窗（新建 / 编辑批注）可拖动、可缩放窗口的会话级几何，不落盘。 */
+  private commentDialogGeom: { x: number; y: number; w: number; h: number } | null = null;
 
   /**
    * 会话内每个文件最近一次成功读到的批注数（恢复兜底 A 用）。
@@ -2231,6 +2233,7 @@ export class PDFPatcher {
     });
 
     modal.open();
+    this.setupCommentDialogWindow(modal);
     window.setTimeout(() => textarea.focus(), 100);
   }
 
@@ -2596,6 +2599,7 @@ export class PDFPatcher {
     });
 
     modal.open();
+    this.setupCommentDialogWindow(modal);
     window.setTimeout(() => textarea.focus(), 100);
   }
 
@@ -2626,6 +2630,110 @@ export class PDFPatcher {
     // 兜底：数组跟踪不到的气泡（历史遗留/重建后丢失记录）直接按 DOM 查删，
     // 保证删除标注后气泡一定同步消失
     document.querySelectorAll(`.fleur-comment-bubble[data-ann-id="${annId}"]`).forEach((el) => el.remove());
+  }
+
+  /**
+   * 让文本批注弹窗（新建 / 编辑批注共用的 Obsidian Modal）可拖动、可缩放。
+   * Obsidian 核心 Modal 默认居中，宽高由 --dialog-width / --dialog-max-* 固定，
+   * 且 titleEl 隐藏后没有可抓的标题栏 —— 这里在 open() 后把 modalEl 锚定到视口坐标，
+   * 补一条顶部拖拽条（避开右上角 X 关闭钮）与右下角缩放手柄。
+   * 几何仅存会话内存（不落盘），下次打开沿用上次拖放的位置和大小。
+   */
+  private setupCommentDialogWindow(modal: Modal): void {
+    const modalEl = modal.modalEl;
+    modalEl.addClass('fleur-comment-dialog-modal');
+
+    const dragBar = modalEl.createDiv();
+    dragBar.addClass('fleur-comment-dialog-drag');
+    dragBar.setAttribute('aria-label', '拖动批注窗口');
+    setIcon(dragBar, 'grip-horizontal');
+    modalEl.insertBefore(dragBar, modalEl.firstChild);
+
+    const resizeGrip = modalEl.createDiv();
+    resizeGrip.addClass('fleur-comment-dialog-resize');
+    resizeGrip.setAttribute('aria-label', '调整批注窗口大小');
+
+    const bounds = () => {
+      const margin = 12;
+      const vw = window.innerWidth;
+      const vh = window.innerHeight;
+      return {
+        minX: margin,
+        minY: margin,
+        maxX: Math.max(margin + 260, vw - margin),
+        maxY: Math.max(margin + 200, vh - margin),
+      };
+    };
+    const clamp = (v: number, lo: number, hi: number) => Math.min(Math.max(v, lo), hi);
+    const apply = (g: { x: number; y: number; w: number; h: number }, clampSize = true) => {
+      const b = bounds();
+      const w = clampSize ? clamp(g.w, Math.min(320, b.maxX - b.minX), b.maxX - b.minX) : g.w;
+      const h = clampSize ? clamp(g.h, Math.min(220, b.maxY - b.minY), b.maxY - b.minY) : g.h;
+      const x = clamp(g.x, b.minX, Math.max(b.minX, b.maxX - w));
+      const y = clamp(g.y, b.minY, Math.max(b.minY, b.maxY - h));
+      modalEl.setCssStyles({
+        position: 'fixed',
+        left: `${Math.round(x)}px`,
+        top: `${Math.round(y)}px`,
+        width: `${Math.round(w)}px`,
+        height: `${Math.round(h)}px`,
+        maxWidth: 'none',
+        maxHeight: 'none',
+        margin: '0',
+      });
+      this.commentDialogGeom = { x, y, w, h };
+    };
+
+    // 首次打开沿用弹窗默认居中位置与尺寸（offset* 不受开场动画 transform 影响）；之后沿用会话记忆
+    const w0 = modalEl.offsetWidth || 560;
+    const h0 = modalEl.offsetHeight || 320;
+    apply(this.commentDialogGeom
+      ? { ...this.commentDialogGeom }
+      : { x: (window.innerWidth - w0) / 2, y: (window.innerHeight - h0) / 2, w: w0, h: h0 });
+
+    const bind = (handle: HTMLElement, mode: 'drag' | 'resize') => {
+      handle.addEventListener('pointerdown', (e: PointerEvent) => {
+        if (e.pointerType === 'mouse' && e.button !== 0) return;
+        e.preventDefault();
+        e.stopPropagation();
+        const start = {
+          x: modalEl.offsetLeft, y: modalEl.offsetTop,
+          w: modalEl.offsetWidth, h: modalEl.offsetHeight,
+        };
+        const sx = e.clientX;
+        const sy = e.clientY;
+        try {
+          handle.setPointerCapture(e.pointerId);
+        } catch {
+          /* 捕获失败不拦拖拽本身 */
+        }
+        const onMove = (ev: PointerEvent) => {
+          const dx = ev.clientX - sx;
+          const dy = ev.clientY - sy;
+          const b = bounds();
+          if (mode === 'drag') {
+            apply({ ...start, x: start.x + dx, y: start.y + dy }, false);
+          } else {
+            // 缩放以左上角为锚点，夹在可见区内
+            apply({
+              ...start,
+              w: clamp(start.w + dx, Math.min(320, b.maxX - b.minX), Math.max(320, b.maxX - start.x)),
+              h: clamp(start.h + dy, Math.min(220, b.maxY - b.minY), Math.max(220, b.maxY - start.y)),
+            });
+          }
+        };
+        const onUp = () => {
+          handle.removeEventListener('pointermove', onMove);
+          handle.removeEventListener('pointerup', onUp);
+          handle.removeEventListener('pointercancel', onUp);
+        };
+        handle.addEventListener('pointermove', onMove);
+        handle.addEventListener('pointerup', onUp);
+        handle.addEventListener('pointercancel', onUp);
+      });
+    };
+    bind(dragBar, 'drag');
+    bind(resizeGrip, 'resize');
   }
 
   // ════════════════════════════════════════════

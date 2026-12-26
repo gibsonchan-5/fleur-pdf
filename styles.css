@@ -972,6 +972,106 @@ body.fleur-pdf-native-mobile .fleur-sidebar-backtop-float svg {
   transition: opacity 0.15s ease;
 }
 
+/* ── 文本批注弹窗（新建 / 编辑批注）：可拖动、可缩放窗口 ──
+   Obsidian 核心 .modal 居中且宽高固定，titleEl 隐藏后没有可抓的标题栏；
+   这里让位给顶部拖拽条，正文区内部滚动，右下角角线手柄调宽高。 */
+.modal.fleur-comment-dialog-modal {
+  padding-top: 36px;
+  overflow: hidden;
+  min-height: 0;
+}
+
+.modal.fleur-comment-dialog-modal .modal-header {
+  display: none;
+}
+
+.modal.fleur-comment-dialog-modal .modal-content {
+  flex: 1 1 auto;
+  min-height: 0;
+  overflow-y: auto;
+}
+
+.modal.fleur-comment-dialog-modal .fleur-comment-dialog-root {
+  display: flex;
+  flex-direction: column;
+  height: 100%;
+  /* 放开核心 480px 上限，让窗口拉宽时输入框跟着变宽 */
+  max-width: none;
+}
+
+.modal.fleur-comment-dialog-modal .fleur-comment-dialog-quote,
+.modal.fleur-comment-dialog-modal .fleur-comment-dialog-label,
+.modal.fleur-comment-dialog-modal .fleur-comment-dialog-btn-row {
+  flex: none;
+}
+
+.modal.fleur-comment-dialog-modal .fleur-comment-dialog-textarea {
+  flex: 1 1 auto;
+  min-height: 90px;
+  /* 高度由窗口右下角手柄统一控制，避免与窗口缩放双重手柄 */
+  resize: none;
+}
+
+/* 顶部拖拽条：右侧避开核心 .modal-header-button 的 X 关闭钮 */
+.fleur-comment-dialog-drag {
+  position: absolute;
+  top: 0;
+  left: 0;
+  right: 40px;
+  height: 32px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  color: var(--text-faint);
+  opacity: 0.55;
+  cursor: grab;
+  touch-action: none;
+  user-select: none;
+  transition: opacity 0.12s ease;
+}
+
+.fleur-comment-dialog-drag:hover,
+.fleur-comment-dialog-drag:active {
+  opacity: 1;
+}
+
+.fleur-comment-dialog-drag:active {
+  cursor: grabbing;
+}
+
+.fleur-comment-dialog-drag svg {
+  display: block;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 auto;
+  color: currentColor;
+}
+
+/* 右下角缩放手柄：自由调整窗口宽高（同便签缩放手柄的角线造型） */
+.fleur-comment-dialog-resize {
+  position: absolute;
+  right: 0;
+  bottom: 0;
+  width: 18px;
+  height: 18px;
+  cursor: nwse-resize;
+  touch-action: none;
+  color: var(--text-muted);
+  z-index: 2;
+}
+
+.fleur-comment-dialog-resize::after {
+  content: '';
+  position: absolute;
+  right: 4px;
+  bottom: 4px;
+  width: 8px;
+  height: 8px;
+  border-right: 2px solid currentColor;
+  border-bottom: 2px solid currentColor;
+  opacity: 0.45;
+}
+
 /* ── Comment Bubble ── */
 .fleur-comment-bubble {
   position: absolute;

@@ -1,9 +1,9 @@
 // 便签一键导出 md 笔记。
 //
 // 覆盖识别：sidecar 里记住上次导出的路径（exportPath，见 note-store.ts）。
-//   · 记得到 → 原地 vault.modify 覆盖（用户移动/改名过也跟过去）；
-//   · 记不到（首次 / 文件已被删）→ 落默认路径 `<noteFolder>/便签 <PDF名>.md`，
-//     默认路径上已有文件同样覆盖 —— 语义就是「这份文件归便签导出管」。
+//   · 记得到且仍在当前 noteFolder 管理范围内 → 原地 vault.modify 覆盖；
+//   · 记不到 / 已被删 / 越界（被篡改的同步副本指向别的笔记）→ 落默认路径
+//     `<noteFolder>/便签 <PDF名>.md`，默认路径上已有文件同样覆盖 —— 语义就是「这份文件归便签导出管」。
 
 import { Notice, TFile, normalizePath } from 'obsidian';
 import type FleurPDFPlugin from '../main';
@@ -49,6 +49,18 @@ export function buildNotesMarkdown(
   return lines.join('\n');
 }
 
+/** 导出路径的受管范围校验：必须是当前 noteFolder 下的 .md（noteFolder 为空 = vault 根目录）。 */
+export function isManagedExportPath(plugin: FleurPDFPlugin, path: string): boolean {
+  if (typeof path !== 'string' || !path) return false;
+  if (path.startsWith('/') || path.includes('\\') || /[\u0000-\u001f\u007f]/.test(path)) return false;
+  const normalized = normalizePath(path);
+  if (!/\.md$/i.test(normalized)) return false;
+  if (normalized.split('/').some((s) => !s || s === '.' || s === '..')) return false;
+  const folder = normalizePath((plugin.settings.noteFolder ?? '').trim()).replace(/^\/+|\/+$/g, '');
+  if (!folder) return !normalized.includes('/');
+  return normalized.startsWith(`${folder}/`);
+}
+
 /** `<noteFolder>/便签 <PDF名>.md`，非法文件名字符按 '_' 处理。 */
 export function defaultExportPath(plugin: FleurPDFPlugin, pdfPath: string): string {
   const pdfName = pdfPath.split('/').pop() ?? pdfPath;
@@ -83,12 +95,20 @@ export async function exportNotesToMd(plugin: FleurPDFPlugin, layer: NoteLayer):
   const { vault } = plugin.app;
   const md = buildNotesMarkdown(pdfPath, notes);
 
-  // 覆盖识别：先跟 sidecar 记的路径，失效再落默认路径
-  let target = layer.currentExportPath;
-  let file = target ? vault.getAbstractFileByPath(target) : null;
-  if (!(file instanceof TFile)) {
+  // 覆盖识别：只跟仍属 noteFolder 管理范围的记忆路径（防被篡改的同步副本把覆盖指到别的笔记）；
+  // 路径失效 / 越界时回退默认路径 `<noteFolder>/便签 <PDF名>.md`
+  let target = '';
+  let file: TFile | null = null;
+  const remembered = layer.currentExportPath;
+  if (remembered && isManagedExportPath(plugin, remembered)) {
+    target = normalizePath(remembered);
+    const existing = vault.getAbstractFileByPath(target);
+    if (existing instanceof TFile) file = existing;
+  }
+  if (!file) {
     target = defaultExportPath(plugin, pdfPath);
-    file = vault.getAbstractFileByPath(target);
+    const existing = vault.getAbstractFileByPath(target);
+    if (existing instanceof TFile) file = existing;
   }
 
   try {

@@ -94,10 +94,11 @@ Then copy `main.js`, `manifest.json`, and `styles.css` to your vault's plugin fo
 
 ### Cross-Device Sync (optional, off by default)
 
-Text annotations (highlights / underlines / comments / AI results) and stylus ink can each be synced
-between your devices. When enabled, the plugin keeps a visible copy per annotated PDF inside your
-vault — `FleurPDF/data/annotations/` for text annotations, `FleurPDF/data/ink/` for ink — which
-travels with whatever sync you already use (Remotely Save, iCloud, …). Files are merged
+Text annotations (highlights / underlines / comments / AI results), stylus ink and sticky notes can
+each be synced between your devices. When enabled, the plugin keeps a visible copy per PDF inside your
+vault — `FleurPDF/data/annotations/` for text annotations, `FleurPDF/data/ink/` for ink, and
+`FleurPDF/data/notes/` for sticky notes — which travels with whatever sync you already use
+(Remotely Save, iCloud, …). Files are merged
 read-merge-write when a PDF opens, after each save, and when a copy change is detected; edits
 resolve last-writer-wins by modification time, and deletions are recorded as tombstones so a stale
 copy on another device cannot resurrect deleted annotations. **Enable the toggles on every device.**
@@ -192,7 +193,7 @@ Notes:
 | `<config dir>/plugins/fleur-pdf/data/ann-<hash>.json` | Highlighted text, comments, colour, the PDF's vault-relative path, deletion tombstones | No (config folder, not indexed) |
 | `<config dir>/plugins/fleur-pdf/data/notes-<hash>.json` | Sticky-note text and position | No |
 | `<config dir>/plugins/fleur-pdf/data.json` | Settings and wordbook. API keys land here **only** if you switch the key store to data.json, or if Obsidian lacks SecretStorage / the keychain write fails (a visible warning is shown in both cases) | No |
-| `FleurPDF/data/annotations/`, `FleurPDF/data/ink/`, `FleurPDF/data/wordbook.json` | Copies used when the optional cross-device toggles are on. **File names include the PDF's base name**; the copies are indexed by Obsidian and carried by whatever sync you use | Yes — only after you enable those toggles |
+| `FleurPDF/data/annotations/`, `FleurPDF/data/ink/`, `FleurPDF/data/notes/`, `FleurPDF/data/wordbook.json` | Copies used when the optional cross-device toggles are on. **File names include the PDF's base name**; the copies are indexed by Obsidian and carried by whatever sync you use | Yes — only after you enable those toggles |
 | `FleurPDF/ink-debug.json` / `.md` | Pointer/touch event log plus a small metadata header (start time, platform, screen size, pixel ratio, touch-point count — no text, no file names), written only while the recorder command runs | Yes — opt-in |
 | Plugin folder `tesseract/` | Downloaded OCR engine and language data | No |
 
@@ -408,9 +409,10 @@ npm run build
 
 ### 批注跨设备同步（可选，默认关）
 
-文本批注（高亮 / 划线 / 批注 / AI 结果）与手写笔迹都可在多台设备间同步。开启后，插件会在 vault 内
-为每本有批注的 PDF 保留一份可见副本——文本批注在 `FleurPDF/data/annotations/`，手写笔迹在
-`FleurPDF/data/ink/`——随你现有的同步方式（Remotely Save、iCloud 等）跨设备流动。合并时机：打开
+文本批注（高亮 / 划线 / 批注 / AI 结果）、手写笔迹与页面便签都可在多台设备间同步（各自独立开关，
+默认关）。开启后，插件会在 vault 内为每本对应的 PDF 保留一份可见副本——文本批注在
+`FleurPDF/data/annotations/`，手写笔迹在 `FleurPDF/data/ink/`，便签在 `FleurPDF/data/notes/`
+——随你现有的同步方式（Remotely Save、iCloud 等）跨设备流动。合并时机：打开
 PDF、每次批注落盘、检测到副本变更；编辑冲突按修改时刻后写者胜，删除记录为持久化墓碑，其他设备上的
 旧副本不会让已删批注「复活」。**需要在每台设备上分别开启开关。** 副本只存在于你自己的 vault 中，
 插件不向任何服务器发送内容，也没有遥测。
@@ -483,7 +485,7 @@ FleurPDF **没有遥测、没有统计、没有崩溃上报，也没有任何自
 | `<配置目录>/plugins/fleur-pdf/data/ann-<哈希>.json` | 高亮文本、注释、颜色、PDF 的 vault 相对路径、删除墓碑 | 否（配置目录，不进索引） |
 | `<配置目录>/plugins/fleur-pdf/data/notes-<哈希>.json` | 便签正文与坐标 | 否 |
 | `<配置目录>/plugins/fleur-pdf/data.json` | 设置与生词本；**仅当**你把密钥存储切到「data.json」，或当前 Obsidian 不支持系统钥匙串 / 钥匙串写入失败时（两种情况都会明确提示）才含明文密钥 | 否 |
-| `FleurPDF/data/annotations/`、`FleurPDF/data/ink/`、`FleurPDF/data/wordbook.json` | 开启跨设备同步后才生成的副本。**文件名含 PDF 基名**，会被 Obsidian 索引并随你的同步工具走 | 是（仅在你开启对应开关后） |
+| `FleurPDF/data/annotations/`、`FleurPDF/data/ink/`、`FleurPDF/data/notes/`、`FleurPDF/data/wordbook.json` | 开启跨设备同步后才生成的副本。**文件名含 PDF 基名**，会被 Obsidian 索引并随你的同步工具走 | 是（仅在你开启对应开关后） |
 | `FleurPDF/ink-debug.json` / `.md` | 手写诊断事件流 + 少量元信息（开始时间、平台、屏幕尺寸、像素比、触点数量；不含正文与文件名），只在运行诊断命令期间写入 | 是（手动开启） |
 | 插件目录 `tesseract/` | 下载的 OCR 引擎与语言包 | 否 |
 

@@ -22,7 +22,7 @@
 
 import type { App } from 'obsidian';
 import { sanitizeTombstoneMap } from '../sanitize';
-import { notesKey, sanitizeNotes, type NotesData, type PDFNote } from './note-store';
+import { notesKey, sanitizeExportPath, sanitizeNotes, type NotesData, type PDFNote } from './note-store';
 
 /** vault 内同步副本目录（非隐藏，随 Remotely Save / iCloud 等跨设备）。 */
 export const NOTE_SYNC_DIR = 'FleurPDF/data/notes';
@@ -82,7 +82,7 @@ function canonicalJson(value: unknown): string {
 export function notesContentKey(data: NotesData): string {
 	const notes = [...(data.notes ?? [])].sort((a, b) => a.id.localeCompare(b.id));
 	const tomb = sanitizeTombstoneMap(data.tombstones);
-	return canonicalJson([notes, data.exportPath ?? '', tomb]);
+	return canonicalJson([notes, sanitizeExportPath(data.exportPath), tomb]);
 }
 
 /**
@@ -104,10 +104,11 @@ export function mergeNotesData(
 
 	// ── 便签合并：远端打底、本端覆盖；同 id 编辑冲突按 updatedAt 后写者胜 ──
 	const byId = new Map<string, PDFNote>();
-	for (const n of Array.isArray(remote?.notes) ? remote.notes : []) {
-		if (n && typeof n.id === 'string') byId.set(n.id, n);
+	// 远端副本可能被手工 / 同步账号篡改：合并前两侧都先过一遍 sanitizeNotes 上限与白名单
+	for (const n of sanitizeNotes(remote?.notes)) {
+		byId.set(n.id, n);
 	}
-	for (const n of Array.isArray(local.notes) ? local.notes : []) {
+	for (const n of sanitizeNotes(local.notes)) {
 		if (!n || typeof n.id !== 'string') continue;
 		const cur = byId.get(n.id);
 		if (!cur) {
@@ -132,8 +133,8 @@ export function mergeNotesData(
 	}
 	notes.sort((a, b) => a.page - b.page || a.createdAt - b.createdAt || a.id.localeCompare(b.id));
 
-	const localExport = typeof local.exportPath === 'string' ? local.exportPath : '';
-	const remoteExport = typeof remote?.exportPath === 'string' ? remote.exportPath : '';
+	const localExport = sanitizeExportPath(local.exportPath);
+	const remoteExport = sanitizeExportPath(remote?.exportPath);
 	const exportPath = localExport || remoteExport;
 
 	const data: NotesData = { notes, exportPath, tombstones: tomb };
@@ -192,7 +193,7 @@ export class NoteSync {
 				file,
 				updatedAt: typeof v.updatedAt === 'string' ? v.updatedAt : '',
 				notes: sanitizeNotes(v.notes),
-				exportPath: typeof v.exportPath === 'string' ? v.exportPath : '',
+				exportPath: sanitizeExportPath(v.exportPath),
 				tombstones: sanitizeTombstoneMap(v.tombstones),
 			};
 		} catch {
@@ -206,8 +207,8 @@ export class NoteSync {
 			version: 1,
 			file: pdfPath,
 			updatedAt: new Date().toISOString(),
-			notes: data.notes,
-			exportPath: data.exportPath ?? '',
+			notes: sanitizeNotes(data.notes),
+			exportPath: sanitizeExportPath(data.exportPath),
 			tombstones: sanitizeTombstoneMap(data.tombstones),
 		};
 	}
@@ -247,7 +248,7 @@ export class NoteSync {
 		const syncNeedsWrite = remote
 			? notesContentKey({
 					notes: remote.notes,
-					exportPath: remote.exportPath ?? '',
+					exportPath: sanitizeExportPath(remote.exportPath),
 					tombstones: remote.tombstones,
 				}) !== notesContentKey(data)
 			: hasContent;

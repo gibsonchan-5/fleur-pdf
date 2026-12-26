@@ -52,6 +52,15 @@ export const NOTE_DEFAULT_H = 160;
 export const NOTE_MIN_W = 120;
 export const NOTE_MIN_H = 80;
 
+/** 便签弹性字段上限（防被篡改的同步副本 / 损坏 sidecar 灌入超大文本或畸形几何）。 */
+const NOTE_MAX_ID_LEN = 200;
+const NOTE_MAX_TEXT_LEN = 200_000;
+const NOTE_MAX_PAGE = 100_000;
+const NOTE_MAX_COORD = 20_000;
+const NOTE_MAX_SIZE = 20_000;
+const NOTE_MAX_TIME = 8.64e15;
+const EXPORT_PATH_MAX_LEN = 400;
+
 let noteSeq = 0;
 
 /** 会话内唯一的便签 id。 */
@@ -64,9 +73,30 @@ function finite(v: unknown, fallback: number): number {
   return typeof v === 'number' && Number.isFinite(v) ? v : fallback;
 }
 
+function clamp(v: number, lo: number, hi: number): number {
+  return Math.min(Math.max(v, lo), hi);
+}
+
+/**
+ * exportPath 字段校验：必须是 vault 相对路径、以 .md 结尾、长度受限、
+ * 无目录穿越 / 空段 / 反斜杠 / 控制字符，非法一律回退空串（按从未导出处理）。
+ * 注意这里只校验路径形态；「必须落在当前导出文件夹内」的业务范围校验在 note-export.ts。
+ */
+export function sanitizeExportPath(v: unknown, fallback = ''): string {
+  if (typeof v !== 'string') return fallback;
+  if (!v || v.length > EXPORT_PATH_MAX_LEN) return fallback;
+  if (/[\u0000-\u001f\u007f]/.test(v)) return fallback;
+  if (v.startsWith('/') || v.includes('\\')) return fallback;
+  if (!/\.md$/i.test(v)) return fallback;
+  const segs = v.split('/');
+  if (segs.some((s) => !s || s === '.' || s === '..')) return fallback;
+  return v;
+}
+
 /**
  * 逐条结构校验（宁缺毋滥：一条坏数据不能毒化整份文件）。
  * 尺寸越界一律夹回合法区间而不是丢弃 —— 丢数据比丢一点版式严重。
+ * 文本长度、页码 / 坐标 / 尺寸上限同样夹紧，避免畸形同步数据拖垮渲染。
  */
 export function sanitizeNotes(raw: unknown): PDFNote[] {
   if (!Array.isArray(raw)) return [];
@@ -74,20 +104,26 @@ export function sanitizeNotes(raw: unknown): PDFNote[] {
   for (const n of raw) {
     if (!n || typeof n !== 'object') continue;
     const { id, page, x, y, w, h, text, createdAt, updatedAt, collapsed } = n as Record<string, unknown>;
-    if (typeof id !== 'string' || !id) continue;
-    if (typeof page !== 'number' || !(page >= 1)) continue;
+    if (typeof id !== 'string' || !id || id.length > NOTE_MAX_ID_LEN) continue;
+    if (id === '__proto__' || id === 'constructor' || id === 'prototype') continue;
+    if (/[\u0000-\u001f\u007f]/.test(id)) continue;
+    if (typeof page !== 'number' || !Number.isFinite(page)) continue;
+    const pageNum = Math.floor(page);
+    if (pageNum < 1 || pageNum > NOTE_MAX_PAGE) continue;
     if (typeof x !== 'number' || !Number.isFinite(x)) continue;
     if (typeof y !== 'number' || !Number.isFinite(y)) continue;
     out.push({
       id,
-      page: Math.floor(page),
-      x,
-      y,
-      w: Math.max(NOTE_MIN_W, finite(w, NOTE_DEFAULT_W)),
-      h: Math.max(NOTE_MIN_H, finite(h, NOTE_DEFAULT_H)),
-      text: typeof text === 'string' ? text : '',
-      createdAt: finite(createdAt, 0),
-      ...(typeof updatedAt === 'number' && Number.isFinite(updatedAt) ? { updatedAt } : {}),
+      page: pageNum,
+      x: clamp(x, 0, NOTE_MAX_COORD),
+      y: clamp(y, 0, NOTE_MAX_COORD),
+      w: clamp(finite(w, NOTE_DEFAULT_W), NOTE_MIN_W, NOTE_MAX_SIZE),
+      h: clamp(finite(h, NOTE_DEFAULT_H), NOTE_MIN_H, NOTE_MAX_SIZE),
+      text: typeof text === 'string' ? text.slice(0, NOTE_MAX_TEXT_LEN) : '',
+      createdAt: clamp(finite(createdAt, 0), 0, NOTE_MAX_TIME),
+      ...(typeof updatedAt === 'number' && Number.isFinite(updatedAt)
+        ? { updatedAt: clamp(updatedAt, 0, NOTE_MAX_TIME) }
+        : {}),
       // 只认 true，其余（缺省/坏值）一律展开态 —— 旧数据零迁移
       ...(collapsed === true ? { collapsed: true } : {}),
     });
@@ -154,7 +190,7 @@ export class NoteStore {
       }
       return {
         notes: sanitizeNotes(parsed.notes),
-        exportPath: typeof parsed.exportPath === 'string' ? parsed.exportPath : '',
+        exportPath: sanitizeExportPath(parsed.exportPath),
         tombstones: sanitizeTombstoneMap(parsed.tombstones),
       };
     } catch {
@@ -193,9 +229,11 @@ export class NoteStore {
 
   /** 覆盖写入；便签全删且没有导出记录/墓碑时直接删文件（不留空壳）。 */
   async save(pdfPath: string, data: NotesData): Promise<void> {
+    const notes = sanitizeNotes(data.notes);
+    const exportPath = sanitizeExportPath(data.exportPath);
     const tombstones = sanitizeTombstoneMap(data.tombstones);
     const hasTombstones = Object.keys(tombstones).length > 0;
-    if (!data.notes.length && !data.exportPath && !hasTombstones) {
+    if (!notes.length && !exportPath && !hasTombstones) {
       await this.remove(pdfPath);
       return;
     }
@@ -206,8 +244,8 @@ export class NoteStore {
       version: 1,
       file: pdfPath,
       updated: Date.now(),
-      notes: data.notes,
-      exportPath: data.exportPath,
+      notes,
+      exportPath,
       tombstones,
     };
     await this.app.vault.adapter.write(this.pathFor(pdfPath), JSON.stringify(payload));
@@ -268,7 +306,7 @@ export class NoteStore {
         if (!file) continue;
         const hasNotes = sanitizeNotes(parsed.notes).length > 0;
         const hasTomb = Object.keys(sanitizeTombstoneMap(parsed.tombstones)).length > 0;
-        const hasExport = typeof parsed.exportPath === 'string' && parsed.exportPath.length > 0;
+        const hasExport = sanitizeExportPath(parsed.exportPath).length > 0;
         if (!hasNotes && !hasTomb && !hasExport) continue;
         seen.add(file);
       } catch {
@@ -317,7 +355,7 @@ export class NoteStore {
           file,
           updated: Date.now(),
           notes: sanitizeNotes(parsed.notes),
-          exportPath: typeof parsed.exportPath === 'string' ? parsed.exportPath : '',
+          exportPath: sanitizeExportPath(parsed.exportPath),
           tombstones: sanitizeTombstoneMap((parsed as { tombstones?: unknown }).tombstones),
         };
         await adapter.write(target, JSON.stringify(payload));

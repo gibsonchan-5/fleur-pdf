@@ -36,7 +36,7 @@ await build({
 const { NOTE_SYNC_DIR, NoteSync, noteSyncFileName, mergeNotesData, notesContentKey } = await import(
 	pathToFileURL(join(outDir, 'note-sync.js')).href
 );
-const { NoteStore, notesKey } = await import(pathToFileURL(join(outDir, 'note-store.js')).href);
+const { NoteStore, notesKey, sanitizeNotes, sanitizeExportPath } = await import(pathToFileURL(join(outDir, 'note-store.js')).href);
 
 let passed = 0;
 function test(name, fn) {
@@ -432,6 +432,55 @@ await testAsync('listLocalPdfPaths：列出所有有内容的 sidecar，跳过�
 	fs.files.set(`${dataDir}/notes-legacy.json`, JSON.stringify({ version: 1, file: 'books/legacy.pdf', notes: [mkNote('l1')] }));
 	const paths = (await store.listLocalPdfPaths()).sort();
 	assert.deepEqual(paths, ['books/a.pdf', 'books/b.pdf', 'books/legacy.pdf', 'books/tomb-only.pdf']);
+});
+
+test('sanitizeNotes：超限字段夹紧 / 畸形 id 与越界页码丢弃', () => {
+	const notes = sanitizeNotes([
+		{ id: 'big', page: 2.9, x: -5, y: 999999, w: 999999, h: 1, text: 'x'.repeat(200_005), createdAt: -3, updatedAt: 5 },
+		{ id: '__proto__', page: 1, x: 0, y: 0, w: 220, h: 160, text: 'bad' },
+		{ id: 'constructor', page: 1, x: 0, y: 0, w: 220, h: 160, text: 'bad' },
+		{ id: 'p', page: 100_001, x: 0, y: 0, w: 220, h: 160, text: 'bad page' },
+		{ id: 'c\u0001', page: 1, x: 0, y: 0, w: 220, h: 160, text: 'ctrl id' },
+		{ id: 'x'.repeat(201), page: 1, x: 0, y: 0, w: 220, h: 160, text: 'long id' },
+	]);
+	assert.deepEqual(notes.map((n) => n.id), ['big']);
+	const n = notes[0];
+	assert.equal(n.page, 2);
+	assert.equal(n.x, 0);
+	assert.equal(n.y, 20_000);
+	assert.equal(n.w, 20_000);
+	assert.equal(n.h, 80);
+	assert.equal(n.text.length, 200_000);
+	assert.equal(n.createdAt, 0);
+	assert.equal(n.updatedAt, 5);
+});
+
+test('sanitizeExportPath：仅接受 vault 内相对 .md，穿越 / 反斜杠 / 超长 / 非 md 回退为空', () => {
+	assert.equal(sanitizeExportPath('FleurPDF/便签 a.md'), 'FleurPDF/便签 a.md');
+	assert.equal(sanitizeExportPath('export.MD'), 'export.MD');
+	const bads = ['', '/abs/a.md', 'a/../b.md', '../a.md', 'a//b.md', 'a\\b.md', 'a.txt', 'a.md\u0000', 'x'.repeat(401) + '.md', 123, null];
+	for (const bad of bads) {
+		assert.equal(sanitizeExportPath(bad), '', JSON.stringify(bad));
+	}
+});
+
+test('exportPath：远端危险路径（穿越 / 非 md）合并时丢弃', () => {
+	const local = { notes: [], exportPath: '', tombstones: {} };
+	for (const bad of ['../secret.md', '/etc/passwd.md', 'notes/a.txt', 'a//b.md']) {
+		const remote = { version: 1, file: 'a.pdf', updatedAt: '', notes: [], exportPath: bad, tombstones: {} };
+		assert.equal(mergeNotesData(local, remote).data.exportPath, '', bad);
+	}
+	const good = { version: 1, file: 'a.pdf', updatedAt: '', notes: [], exportPath: 'FleurPDF/a.md', tombstones: {} };
+	assert.equal(mergeNotesData(local, good).data.exportPath, 'FleurPDF/a.md');
+});
+
+await testAsync('sidecar 读写：非法 exportPath 不落盘，读回为空', async () => {
+	const fs = makeFs();
+	const store = new NoteStore(makeDevice(fs).app, 'fleur-pdf');
+	await store.save('books/x.pdf', { notes: [mkNote('n1')], exportPath: '../evil.md', tombstones: {} });
+	const back = await store.load('books/x.pdf');
+	assert.equal(back.exportPath, '');
+	assert.deepEqual(back.notes.map((n) => n.id), ['n1']);
 });
 
 console.log(`\n${passed} 个断言组通过${process.exitCode ? '（存在失败）' : ''}`);
