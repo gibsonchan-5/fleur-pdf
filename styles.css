@@ -934,12 +934,10 @@ body.fleur-pdf-native-mobile .fleur-sidebar-backtop-float svg {
   background-color: var(--background-primary);
   outline: none;
   box-sizing: border-box;
-  /* 不引入 border-color/background transition；focus 指示由末尾的防御块用 box-shadow 处理 */
-  /* 提升为独立合成层：输入引起的 repaint 只发生在本元素自己的 GPU 纹理上，
-     背景层保持静止（配合末尾防御块消除 IME 合成期的底色闪烁） */
-  transform: translateZ(0);
-  will-change: transform;
-  backface-visibility: hidden;
+  /* 不引入 border-color/background transition；focus 指示由末尾的防御块用 box-shadow 处理。
+     ⚠️ 不要给 textarea 加 transform / will-change / backface-visibility：强制合成层会让
+     中文 IME 合成输入发粘（弹窗放大后每敲一个字整块大图层重绘，macOS 上表现为明显卡顿）；
+     输入底色闪烁已由末尾 !important + transition:none 锁死，无需靠合成层隔离。 */
 }
 
 .fleur-comment-dialog-btn-row {

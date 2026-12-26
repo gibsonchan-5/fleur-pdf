@@ -11,6 +11,7 @@ import type FleurPDFPlugin from './main';
 import type { Annotation } from './types';
 import { AIChatPanel } from './ai-chat-modal';
 import { markdownToPlain } from './md-utils';
+import { NoteArrowKeyGuard } from './notes/note-keys';
 import { normalizeWhitespace } from './text-utils';
 import { withAlpha } from './color-utils';
 import { DEFAULT_HIGHLIGHT_OPACITY } from './settings';
@@ -2734,6 +2735,25 @@ export class PDFPatcher {
     };
     bind(dragBar, 'drag');
     bind(resizeGrip, 'resize');
+
+    const textarea = modalEl.querySelector<HTMLTextAreaElement>('.fleur-comment-dialog-textarea');
+    if (textarea) this.attachCommentDialogKeyGuard(modal, textarea);
+  }
+
+  /**
+   * 批注弹窗输入框的左右方向键归光标（复用便签的 NoteArrowKeyGuard）：
+   * Obsidian PDF 视图把 ArrowLeft/ArrowRight 注册进 app.keymap 且在 window 捕获阶段处理，
+   * 守卫不排除 TEXTAREA —— 不接管时在批注框里按左右键会翻页而不是移动光标。
+   */
+  private attachCommentDialogKeyGuard(modal: Modal, textarea: HTMLTextAreaElement): void {
+    const guard = new NoteArrowKeyGuard(this.plugin.app);
+    textarea.addEventListener('focus', () => guard.acquire());
+    textarea.addEventListener('blur', () => guard.release());
+    const prevOnClose = modal.onClose.bind(modal);
+    modal.onClose = () => {
+      guard.release();
+      prevOnClose();
+    };
   }
 
   // ════════════════════════════════════════════
