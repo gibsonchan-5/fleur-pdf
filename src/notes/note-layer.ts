@@ -15,9 +15,10 @@
 //
 // 数据不随 DOM 走：notes 数组是唯一真相源，页面重建只是重画。
 
-import { Notice, setIcon } from 'obsidian';
+import { Notice, Platform, setIcon } from 'obsidian';
 import type FleurPDFPlugin from '../main';
 import { NoteArrowKeyGuard } from './note-keys';
+import { NoteEditorSheet } from './note-editor';
 import {
   mintNoteId,
   NOTE_DEFAULT_H,
@@ -65,6 +66,10 @@ export class NoteLayer {
   private keyGuard: NoteArrowKeyGuard;
   /** 便签正文自上次落盘后是否有改动（避免 IME 抖动造成的空 blur 反复写盘 + 同步）。 */
   private textDirty = false;
+  /** 移动端便签编辑面板（body 级固定输入层，见 note-editor.ts）；桌面端不创建。 */
+  private editorSheet: NoteEditorSheet | null = null;
+  /** 移动端编辑面板输入期间的写盘去抖（停手才落盘 + 推同步副本）。 */
+  private persistTimer: number | null = null;
 
   constructor(private plugin: FleurPDFPlugin) {
     this.store = new NoteStore(plugin.app, plugin.manifest.id);
@@ -136,6 +141,8 @@ export class NoteLayer {
       return;
     }
     if (this.pdfPath !== handle.filePath) {
+      // 切书 / 换文件：先把旧书的编辑面板收尾落盘（persist 同步捕获旧 pdfPath）
+      this.closeMobileEditor(true);
       let data: NotesData;
       try {
         // 跨设备同步开启时 pull-merge 同步副本（关闭时原样返回本地 sidecar 数据）
@@ -161,6 +168,11 @@ export class NoteLayer {
 
   /** 关开关 / 解析失败：只拆 DOM 与观察者，数据留在内存与 sidecar。 */
   detachAll(): void {
+    this.closeMobileEditor(true);
+    if (this.persistTimer !== null) {
+      window.clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
     this.keyGuard.release();
     if (this.reconcileTimer !== null) {
       window.clearTimeout(this.reconcileTimer);
@@ -179,6 +191,8 @@ export class NoteLayer {
       this.syncTimer = null;
     }
     this.detachAll();
+    this.editorSheet?.destroy();
+    this.editorSheet = null;
   }
 
   private detachSurfaces(): void {
@@ -193,9 +207,14 @@ export class NoteLayer {
 
   /** 焦点是否落在便签正文输入框（编辑中不重绘，避免打断输入与丢焦点）。 */
   private isEditingNote(): boolean {
+    if (this.editorSheet?.active) return true;
     const doc = this.root?.ownerDocument ?? document;
     const ae = doc.activeElement;
-    return !!ae && typeof (ae as HTMLElement).closest === 'function' && !!(ae as HTMLElement).closest('.fleur-pdf-note-text');
+    return (
+      !!ae &&
+      typeof (ae as HTMLElement).closest === 'function' &&
+      !!(ae as HTMLElement).closest('.fleur-pdf-note-text, .fleur-pdf-note-editor-text')
+    );
   }
 
   /** 采纳合并结果；返回内容是否确实变化（按规范指纹，数组顺序差异不算）。 */
@@ -448,8 +467,12 @@ export class NoteLayer {
       this.removeNote(note.id);
     });
 
-    // Android 输入法防抖：关闭拼写检查 / 自动更正 / 自动大写（Obsidian 自己的输入框同样关），
-    // 避免软键盘在删除（Backspace）时反复做拼写与候选校正、触发候选栏高度变化与多余输入事件
+    // 便签正文输入框。
+    // 桌面端：页内直接编辑（原行为）。
+    // 移动端：只读展示 —— Android WebView 里嵌在 pdf.js 页面内的 textarea 退格删除
+    // 严重发粘（见 note-editor.ts 文件头），点按改为打开 body 级底部编辑面板输入。
+    // 拼写检查 / 自动更正 / 自动大写一律关掉（与 Obsidian 自己的输入框一致）。
+    const mobileInline = Platform.isMobile;
     const ta = el.createEl('textarea', {
       cls: 'fleur-pdf-note-text',
       attr: {
@@ -459,6 +482,7 @@ export class NoteLayer {
         enterkeyhint: 'enter',
       },
     });
+    if (mobileInline) ta.readOnly = true;
     ta.placeholder = '写点什么…';
     ta.value = note.text;
     ta.addEventListener('input', () => {
@@ -469,6 +493,8 @@ export class NoteLayer {
       this.textDirty = true;
     });
     ta.addEventListener('blur', () => {
+      // 移动端页内只读、改动与落盘全走编辑面板（见 note-editor.ts），此处不重复处理
+      if (Platform.isMobile) return;
       void (async () => {
         // 只有正文真的改过才落盘 + 推同步副本：输入法在删除/合成期间偶尔会派发
         // 没有内容变化的 blur，空写盘在开启跨设备同步时会连带读写 vault 副本、放大卡顿
@@ -484,8 +510,24 @@ export class NoteLayer {
     });
     // 输入期间左右键归光标：Obsidian PDF 视图的翻页守卫漏了 TEXTAREA，
     // 焦点进来时压入自己的 Scope（返回 true，不 preventDefault），离开即归还。
-    ta.addEventListener('focus', () => this.keyGuard.acquire());
+    ta.addEventListener('focus', () => {
+      if (Platform.isMobile) {
+        // 页内 textarea 只作展示：聚焦即交给体外面板（面板聚焦时自动让出页内焦点）
+        this.openMobileEditor(note.id);
+        return;
+      }
+      this.keyGuard.acquire();
+    });
+    if (Platform.isMobile) {
+      // 兜底入口：个别 WebView 里只读 textarea 点按不一定派发 focus，click 也接一道
+      ta.addEventListener('click', (e) => {
+        if (this.yieldsToInk(undefined, e.target)) return;
+        this.openMobileEditor(note.id);
+      });
+    }
     ta.addEventListener('blur', () => {
+      // 移动端左右键由编辑面板接管（焦点根本不在页内 textarea 上）
+      if (Platform.isMobile) return;
       // 焦点落在另一张便签上时保持接管（blur 先于 focus 时也不会漏）
       const ae = ta.ownerDocument?.activeElement as HTMLElement | null;
       if (ae && ae.closest?.('.fleur-pdf-note')) return;
@@ -631,6 +673,8 @@ export class NoteLayer {
   private removeNote(id: string): void {
     const note = this.notes.find((n) => n.id === id);
     if (!note) return;
+    // 正在编辑这张便签：直接收起面板且不落盘（便签已删，未保存的改动一并作废）
+    if (this.editorSheet?.editingNoteId === id) this.editorSheet.close(false);
     // 墓碑时刻必须晚于该便签最近一次修改（删除永远胜出），并随同一次落盘写入
     const stamp = typeof note.updatedAt === 'number' && Number.isFinite(note.updatedAt) ? note.updatedAt : note.createdAt;
     this.tombstones[id] = Math.max(Date.now(), (Number.isFinite(stamp) ? stamp : 0) + 1);
@@ -755,8 +799,91 @@ export class NoteLayer {
     this.notes.push(note);
     this.renderPage(page);
     await this.persist();
+    if (Platform.isMobile) {
+      // 移动端：不走页内 textarea，直接打开 body 级编辑面板
+      this.openMobileEditor(note.id);
+      return;
+    }
     const dom = this.surfaces.get(page)?.notes.get(note.id);
     this.focusNote(dom?.querySelector<HTMLTextAreaElement>('.fleur-pdf-note-text'), sf);
+  }
+
+  /* ------------------------------ 移动端编辑面板 ------------------------------ */
+
+  /** 打开（或切换）移动端正文编辑面板；同一张便签重复调用只重新聚焦。 */
+  private openMobileEditor(noteId: string): void {
+    if (!Platform.isMobile) return;
+    const note = this.notes.find((n) => n.id === noteId);
+    if (!note) return;
+    this.ensureEditorSheet().open(note.id, note.text);
+  }
+
+  /** 收尾并关闭编辑面板（落盘 / 丢弃由 flush 决定）。 */
+  private closeMobileEditor(flush: boolean): void {
+    if (this.editorSheet?.active) this.editorSheet.close(flush);
+  }
+
+  private ensureEditorSheet(): NoteEditorSheet {
+    if (this.editorSheet) return this.editorSheet;
+    this.editorSheet = new NoteEditorSheet({
+      onChange: (noteId, value) => this.onEditorInput(noteId, value),
+      onFlush: () => this.flushEditorEdits(),
+      onKeyGuard: (active) => {
+        if (active) this.keyGuard.acquire();
+        else this.keyGuard.release();
+      },
+    });
+    return this.editorSheet;
+  }
+
+  /** 面板输入：实时写回便签数据 + 镜像到页内只读 textarea（停手 700ms 才落盘）。 */
+  private onEditorInput(noteId: string, value: string): void {
+    const note = this.notes.find((n) => n.id === noteId);
+    if (!note) return;
+    if (note.text !== value) {
+      note.text = value;
+      note.updatedAt = Date.now();
+      this.textDirty = true;
+      this.schedulePersist();
+    }
+    this.mirrorNoteText(noteId, value);
+  }
+
+  /** 把最新正文同步到页内展示用的只读 textarea（不重建 DOM，不打断输入）。 */
+  private mirrorNoteText(noteId: string, value: string): void {
+    for (const sf of this.surfaces.values()) {
+      const el = sf.notes.get(noteId);
+      if (!el) continue;
+      const ta = el.querySelector<HTMLTextAreaElement>('.fleur-pdf-note-text');
+      if (ta && ta.value !== value) ta.value = value;
+    }
+  }
+
+  /** 编辑面板输入期间的落盘去抖：连续输入不反复写盘 / 推同步副本。 */
+  private schedulePersist(): void {
+    if (this.persistTimer !== null) window.clearTimeout(this.persistTimer);
+    this.persistTimer = window.setTimeout(() => {
+      this.persistTimer = null;
+      if (!this.textDirty) return;
+      this.textDirty = false;
+      void this.persist();
+    }, 700);
+  }
+
+  /** 面板收尾（关闭 / 切便签 / 退后台）：立即落盘，并补上编辑期间延迟的外部合并。 */
+  private flushEditorEdits(): void {
+    if (this.persistTimer !== null) {
+      window.clearTimeout(this.persistTimer);
+      this.persistTimer = null;
+    }
+    if (this.textDirty) {
+      this.textDirty = false;
+      void this.persist();
+    }
+    if (this.pendingExternalMerge) {
+      this.pendingExternalMerge = false;
+      void this.syncNow();
+    }
   }
 
   /**
