@@ -4771,6 +4771,9 @@ body.fleur-pdf-dict-dragging {
   font-size: var(--fleur-note-font-size, 15px);
   line-height: 1.5;
   overflow: hidden;
+  /* 独立布局/绘制容器：正文编辑引起的重绘只落在便签自身，
+     不向上冲到 pdf.js 的大画布 / 页面层，减少移动端软键盘输入时的整层重绘。 */
+  contain: layout style paint;
 }
 
 /* 顶栏 = 拖拽把手区（删除键在右端，各自是独立点击目标） */
@@ -4826,6 +4829,18 @@ body.fleur-pdf-dict-dragging {
   padding: 2px 8px 8px;
   outline: none;
   overflow-y: auto;
+  /* 与插件其它 textarea 同一道防御：Obsidian 核心对 textarea 的 :focus/:active/:hover
+     定义了 border/box-shadow/background 过渡，Android 输入法合成或退格时伪类抖动会反复
+     启动 150ms 过渡动画（观感即「删除发粘/卡顿」）。这里彻底关掉过渡并锁死三态。 */
+  transition: none !important;
+}
+.fleur-pdf-note-text:hover,
+.fleur-pdf-note-text:active,
+.fleur-pdf-note-text:focus {
+  border: none !important;
+  background: transparent !important;
+  box-shadow: none !important;
+  transition: none !important;
 }
 .fleur-pdf-note-text::placeholder {
   color: currentColor;
