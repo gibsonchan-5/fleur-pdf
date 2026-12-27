@@ -32,7 +32,7 @@
 // mobile-ink 的生产做法，照用。
 
 import type { App } from 'obsidian';
-import { isNoteEditorTarget, isNoteTouchControl } from '../../notes/note-touch';
+import { isNoteTouchControl } from '../../notes/note-touch';
 import {
 	addStrokeGap,
 	hasGapBefore,
@@ -1368,10 +1368,6 @@ export class InkOverlayEngine {
 		// 直尺优先：拖尺身 / 旋转把手的事件在这里吃掉，绝不能落进落墨手势
 		//（document capture 比尺子自身的监听先到，短路只能做在这里）。
 		if (this.rulerEl && this.handleRulerDown(e)) return;
-		// 便签移动端编辑面板（body 级固定输入层，见 note-editor.ts）：不属于 PDF 页面
-		// 手势。不放行的话，document 捕获层会把面板上的点按 / 拖选当成落在页上的
-		// 滚动或落墨吞掉（输入框点不进去、光标拖不动）。
-		if (isNoteEditorTarget(e.target)) return;
 		if (e.pointerType === 'touch') {
 			// 手指只滚动，永不落墨（画 / 擦 / 套索是笔和鼠标的活）。
 			// 笔活动窗口内的 touch 一律视为掌压 → 无视，防止书写时掌缘把页面拖走。

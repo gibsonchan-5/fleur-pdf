@@ -4829,9 +4829,6 @@ body.fleur-pdf-dict-dragging {
   padding: 2px 8px 8px;
   outline: none;
   overflow-y: auto;
-  /* body 设了 user-select:none（Chromium 下会继承进 textarea），文本输入框显式还原 */
-  user-select: text;
-  -webkit-user-select: text;
   /* 与插件其它 textarea 同一道防御：Obsidian 核心对 textarea 的 :focus/:active/:hover
      定义了 border/box-shadow/background 过渡，Android 输入法合成或退格时伪类抖动会反复
      启动 150ms 过渡动画（观感即「删除发粘/卡顿」）。这里彻底关掉过渡并锁死三态。 */
@@ -4848,89 +4845,6 @@ body.fleur-pdf-dict-dragging {
 .fleur-pdf-note-text::placeholder {
   color: currentColor;
   opacity: 0.5;
-}
-
-/* ── 移动端便签编辑面板（body 级固定底部输入层，见 notes/note-editor.ts）──
-   页内 textarea 在 Android WebView 上退格删除发粘；编辑改到这块脱离 PDF 页面
-   DOM 的面板里（与批注弹窗同级），页内 textarea 只读展示、实时镜像。
-   面板挂在 body 上：用 fixed + left/right 0 + margin auto 居中限宽，
-   不给容器或 textarea 加 transform（强制合成层会让输入法合成发粘）。 */
-.fleur-pdf-note-editor {
-  position: fixed;
-  left: 0;
-  right: 0;
-  bottom: 0;
-  z-index: var(--layer-modal, 50);
-  margin-left: auto;
-  margin-right: auto;
-  width: 100%;
-  max-width: 680px;
-  display: flex;
-  flex-direction: column;
-  gap: 8px;
-  padding: 10px 12px max(10px, var(--safe-area-inset-bottom, env(safe-area-inset-bottom)));
-  box-sizing: border-box;
-  background: var(--background-primary);
-  color: var(--text-normal);
-  border: 1px solid var(--background-modifier-border);
-  border-bottom: none;
-  border-radius: 14px 14px 0 0;
-  box-shadow: 0 -6px 24px rgba(0, 0, 0, 0.18);
-}
-.fleur-pdf-note-editor.is-hidden {
-  display: none !important;
-}
-.fleur-pdf-note-editor-head {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 8px;
-  user-select: none;
-  -webkit-user-select: none;
-}
-.fleur-pdf-note-editor-title {
-  font-size: var(--font-ui-small, 13px);
-  font-weight: 600;
-  color: var(--text-muted);
-  padding-left: 4px;
-}
-.fleur-pdf-note-editor-done {
-  padding: 6px 16px;
-  border-radius: 999px;
-  font-size: var(--font-ui-small, 13px);
-  font-weight: 600;
-  color: var(--text-on-accent);
-  background: var(--interactive-accent);
-  cursor: pointer;
-}
-.fleur-pdf-note-editor-text {
-  width: 100%;
-  min-height: 96px;
-  max-height: 38vh;
-  box-sizing: border-box;
-  resize: none;
-  padding: 10px 12px;
-  border-radius: 8px;
-  border: 1px solid var(--background-modifier-border) !important;
-  background: var(--background-secondary) !important;
-  color: var(--text-normal) !important;
-  font-family: inherit;
-  font-size: 16px;
-  line-height: 1.5;
-  outline: none;
-  overflow-y: auto;
-  box-shadow: none !important;
-  transition: none !important;
-  user-select: text;
-  -webkit-user-select: text;
-}
-.fleur-pdf-note-editor-text:hover,
-.fleur-pdf-note-editor-text:active,
-.fleur-pdf-note-editor-text:focus {
-  background: var(--background-secondary) !important;
-  border-color: var(--background-modifier-border) !important;
-  box-shadow: none !important;
-  transition: none !important;
 }
 
 /* 右下角缩放手把：两条短角线，不描边 */

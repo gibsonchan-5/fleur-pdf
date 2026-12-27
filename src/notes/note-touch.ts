@@ -9,17 +9,6 @@
 /** 手写模式下手指仍可点按的便签控件选择器（折叠 / 删除）。 */
 export const NOTE_TOUCH_CONTROLS = '.fleur-pdf-note-fold, .fleur-pdf-note-del';
 
-/** 移动端便签编辑面板（body 级固定输入层，见 note-editor.ts）根节点的类名 / 选择器。 */
-export const NOTE_EDITOR_CLASS = 'fleur-pdf-note-editor';
-export const NOTE_EDITOR_SELECTOR = `.${NOTE_EDITOR_CLASS}`;
-
-/** 事件目标（或其祖先）是否落在移动端便签编辑面板内。 */
-export function isNoteEditorTarget(target: EventTarget | null): boolean {
-  const el = target as Element | null;
-  if (!el || typeof el.closest !== 'function') return false;
-  return el.closest(NOTE_EDITOR_SELECTOR) !== null;
-}
-
 /** 事件目标（或其祖先）是否落在便签的触屏可点控件上。 */
 export function isNoteTouchControl(target: EventTarget | null): boolean {
   const el = target as Element | null;
