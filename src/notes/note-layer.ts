@@ -63,8 +63,6 @@ export class NoteLayer {
   private syncTimer: number | null = null;
   /** 便签正文聚焦期间接管左右键（Obsidian PDF 视图漏判 TEXTAREA，见 note-keys.ts）。 */
   private keyGuard: NoteArrowKeyGuard;
-  /** 便签正文自上次落盘后是否有改动（避免 IME 抖动造成的空 blur 反复写盘 + 同步）。 */
-  private textDirty = false;
 
   constructor(private plugin: FleurPDFPlugin) {
     this.store = new NoteStore(plugin.app, plugin.manifest.id);
@@ -448,34 +446,16 @@ export class NoteLayer {
       this.removeNote(note.id);
     });
 
-    // Android 输入法防抖：关闭拼写检查 / 自动更正 / 自动大写（Obsidian 自己的输入框同样关），
-    // 避免软键盘在删除（Backspace）时反复做拼写与候选校正、触发候选栏高度变化与多余输入事件
-    const ta = el.createEl('textarea', {
-      cls: 'fleur-pdf-note-text',
-      attr: {
-        spellcheck: 'false',
-        autocapitalize: 'off',
-        autocorrect: 'off',
-        enterkeyhint: 'enter',
-      },
-    });
+    const ta = el.createEl('textarea', { cls: 'fleur-pdf-note-text' });
     ta.placeholder = '写点什么…';
     ta.value = note.text;
     ta.addEventListener('input', () => {
-      const value = ta.value;
-      if (value === note.text) return;
-      note.text = value;
+      note.text = ta.value;
       note.updatedAt = Date.now();
-      this.textDirty = true;
     });
     ta.addEventListener('blur', () => {
       void (async () => {
-        // 只有正文真的改过才落盘 + 推同步副本：输入法在删除/合成期间偶尔会派发
-        // 没有内容变化的 blur，空写盘在开启跨设备同步时会连带读写 vault 副本、放大卡顿
-        if (this.textDirty) {
-          this.textDirty = false;
-          await this.persist();
-        }
+        await this.persist();
         if (this.pendingExternalMerge) {
           this.pendingExternalMerge = false;
           await this.syncNow();
