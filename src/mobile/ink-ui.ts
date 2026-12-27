@@ -15,6 +15,7 @@ import { Notice, setIcon } from 'obsidian';
 import type FleurPDFPlugin from '../main';
 import type { InkEngine, PenSpec } from './ink-engine';
 import { InkOverlayEngine, type InkTool } from './ink/overlay-engine';
+import { shouldEndInkSession } from './ink/session-guard';
 import { v1EntryToStroke, INK_SHAPE_DEFAULT_FILL, type InkStroke, type InkStrokeShape } from './ink/strokes';
 import { InkStore } from './ink-store';
 import { openSnapResult } from './snap-result';
@@ -105,6 +106,16 @@ export class InkUI {
 
 	/** 是否处于手写模式。 */
 	private active = false;
+	/**
+	 * 当前手写会话绑定的 PDF 视图 / pdf.js viewer / 路径（切换离开与判活用）。
+	 * 视图被卸载重建（如移动端打开 epub 再切回 PDF）后旧会话必须结束，否则
+	 * 覆盖层挂在已销毁的 viewer 上、body 的触控接管类残留 → 新 PDF 滚不动。
+	 */
+	private inkView: any = null;
+	private inkViewer: any = null;
+	private inkFilePath = '';
+	/** 自动离场（切换文件 / 视图）进行中：防工作区事件重复触发并发退出。 */
+	private leavingInk = false;
 	/** 折叠态圆钮（胶囊内常驻 DOM，显隐由 .is-collapsed 的 CSS 控制）。 */
 	private collapsedSeg: HTMLElement | null = null;
 	/** 当前选中的笔序号（对应 DEFAULT_PENS）。 */
@@ -303,6 +314,7 @@ export class InkUI {
 			this.plugin.app.workspace.on('layout-change', () => {
 				const path = this.plugin.app.workspace.getActiveFile()?.path ?? null;
 				void this.flushBeforeLeave(path);
+				this.syncInkSession(null);
 			}),
 		);
 
@@ -317,10 +329,16 @@ export class InkUI {
 
 		// ── 按当前视图同步悬浮胶囊的显隐 ──
 		this.plugin.registerEvent(
-			this.plugin.app.workspace.on('active-leaf-change', () => this.syncSwitcherVisibility()),
+			this.plugin.app.workspace.on('active-leaf-change', () => {
+				this.syncSwitcherVisibility();
+				this.syncInkSession(null);
+			}),
 		);
 		this.plugin.registerEvent(
-			this.plugin.app.workspace.on('file-open', () => this.syncSwitcherVisibility()),
+			this.plugin.app.workspace.on('file-open', (file) => {
+				this.syncSwitcherVisibility();
+				this.syncInkSession(file?.path ?? null);
+			}),
 		);
 		// 分屏比例拖动 / 转屏 / 窗格销毁重建 → 重新认领宿主并夹回位置
 		this.plugin.registerEvent(
@@ -390,10 +408,19 @@ export class InkUI {
 			console.warn('[FleurPDF Ink] resolve() 失败:', why, this.engine.resolveDebug);
 			return;
 		}
+		// 解析期间用户可能已经切走（或 PDF 视图被重建）：此时挂到旧视图上会留下
+		// 失效会话，放弃本次进入，避免污染新页面的滚动
+		if (this.isViewStale(handle.view)) return;
+
+		// 记录本次会话绑定的 PDF 视图 / viewer / 路径（离场判定用）
+		this.inkView = handle.view;
+		this.inkViewer = handle.viewer;
+		this.inkFilePath = handle.filePath;
 
 		// 覆盖层引擎挂上 —— 输入 / 渲染 / 橡皮 / 套索全归它管。
 		// 不再需要 pdf.js 的编辑模式与 UIManager：这两层正是旧架构一切顽疾的来源。
-		this.overlay.attach(handle.viewer);
+		// 第二个参数把输入接管范围限定在该 PDF 的视图容器内（容器外放行原生手势）。
+		this.overlay.attach(handle.viewer, (handle.view as { containerEl?: HTMLElement } | null)?.containerEl ?? null);
 		this.applyInkTuning();
 		this.shapeMode = false; // 临时模式不跨进出手写会话，进来永远是普通笔
 		this.overlay.setTool(this.currentTool());
@@ -510,19 +537,26 @@ export class InkUI {
 		this.lastStrokes = strokes;
 	}
 
-	async exitInk(): Promise<void> {
+	async exitInk(opts?: { silent?: boolean }): Promise<void> {
 		// 退出即落盘：点「完成」的用户语义是「我写完了」。
+		// 自动离场（切文件 / 视图销毁）传 silent，静默落盘不弹提示。
 		this.cancelAutoSave();
 		this.overlay.flushActiveStroke();
-		await this.autoSave(false);
+		await this.autoSave(opts?.silent === true);
 
 		this.offOverlayChange?.();
 		this.offOverlayChange = null;
 		this.offOverlaySnap?.();
 		this.offOverlaySnap = null;
+		// flushActiveStroke 的 emitChange 可能又排了一个空闲落盘定时器：摘监听前清掉，
+		// 否则 detach 清空 pages 后定时器触发会把空笔迹写回 sidecar
+		this.cancelAutoSave();
 		this.overlay.detach();
 
 		this.active = false;
+		this.inkView = null;
+		this.inkViewer = null;
+		this.inkFilePath = '';
 		document.body.removeClass('fleur-pdf-ink-active');
 		this.syncSwitcher();
 		this.penBar?.remove();
@@ -658,6 +692,9 @@ export class InkUI {
 		this.overlay.detach();
 		this.lastSavedJson = '';
 		this.active = false;
+		this.inkView = null;
+		this.inkViewer = null;
+		this.inkFilePath = '';
 		document.body.removeClass('fleur-pdf-ink-active');
 		this.syncSwitcher();
 		this.penBar?.remove();
@@ -747,8 +784,73 @@ export class InkUI {
 		const cur = this.engine.pdfFilePath;
 		if (!cur) return;
 		if (nextPath && nextPath === cur) return;
+		// 已判定要离开当前 PDF（切到其他文件 / 视图被销毁）：交给会话离场统一
+		// 静默落盘并摘监听，不在这里和 exitInk 并发写盘
+		if (this.sessionShouldEnd(nextPath)) {
+			this.syncInkSession(nextPath);
+			return;
+		}
 		this.cancelAutoSave();
 		await this.autoSave(true);
+	}
+
+	/* ==================== 手写会话与 PDF 视图的生命周期 ==================== */
+
+	/** 活动叶子是否侧边栏（左右 dock）：焦点落到侧边栏不算离开 PDF，会话保留。 */
+	private isSidebarLeaf(leaf: any): boolean {
+		try {
+			const ws = this.plugin.app.workspace as unknown as { leftSplit?: unknown; rightSplit?: unknown };
+			if (!leaf || typeof leaf.getRoot !== 'function') return false;
+			const root = leaf.getRoot();
+			return root != null && (root === ws.leftSplit || root === ws.rightSplit);
+		} catch {
+			return false;
+		}
+	}
+
+	/** 该 PDF 视图是否已不是当前活动的主区视图（用于 enterInk 异步解析后的过期校验）。 */
+	private isViewStale(view: any): boolean {
+		const leaf: any = this.plugin.app.workspace.activeLeaf ?? null;
+		if (!leaf || this.isSidebarLeaf(leaf)) return false;
+		return leaf.view !== view;
+	}
+
+	/**
+	 * 活动文件 / 活动叶子 / 布局变化后：手写会话已不在当前 PDF 视图上就自动离场。
+	 *
+	 * 自动离场 = 静默落盘 → 摘掉覆盖层 document 监听与 body 的触控接管类 → 回到
+	 * 编辑态。这样切到的其他页面立即恢复原生滚动；从 epub 等视图切回 PDF 时也是
+	 * 干净的新会话（再点手写会重新 resolve 当前 viewer），不会沿用已销毁的旧视图。
+	 */
+	private syncInkSession(nextPath: string | null): void {
+		if (!this.active || this.leavingInk) return;
+		if (!this.sessionShouldEnd(nextPath)) return;
+		void this.leaveInkForNavigation();
+	}
+
+	/** 当前手写会话是否已随活动文件 / 视图变化而离开（纯判定，无副作用）。 */
+	private sessionShouldEnd(nextPath: string | null): boolean {
+		if (!this.active) return false;
+		const leaf: any = this.plugin.app.workspace.activeLeaf ?? null;
+		return shouldEndInkSession({
+			nextFilePath: nextPath,
+			inkFilePath: this.inkFilePath,
+			activeLeafKnown: !!leaf,
+			activeIsSidebar: this.isSidebarLeaf(leaf),
+			activeView: leaf?.view,
+			attachedView: this.inkView,
+			attachedViewer: this.inkViewer,
+		});
+	}
+
+	private async leaveInkForNavigation(): Promise<void> {
+		if (this.leavingInk) return;
+		this.leavingInk = true;
+		try {
+			await this.exitInk({ silent: true });
+		} finally {
+			this.leavingInk = false;
+		}
 	}
 
 	/* ============================ 工具切换 ============================ */

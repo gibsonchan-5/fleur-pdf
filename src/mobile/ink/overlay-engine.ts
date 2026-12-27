@@ -386,6 +386,12 @@ function strokeHitsCircle(s: InkStroke, cx: number, cy: number, r: number): bool
 export class InkOverlayEngine {
 	/** pdf.js PDFViewer 引用（attach 时注入）。 */
 	private viewer: any = null;
+	/**
+	 * 当前绑定的 PDF 视图容器（attach 时注入 / 由 viewer 根节点反查）。
+	 * 输入监听虽挂在 document 上，但只接管该容器内的事件 —— 容器外一律放行，
+	 * 见 eventInPdfScope。
+	 */
+	private containerEl: HTMLElement | null = null;
 	private app: App;
 
 	/** 页面覆盖层表（1 基页码 → surface）。 */
@@ -475,9 +481,17 @@ export class InkOverlayEngine {
 	/* ------------------------------ 生命周期 ------------------------------ */
 
 	/** 挂载：装观察器与输入监听，给已渲染的页挂覆盖层。 */
-	attach(viewer: any): void {
+	attach(viewer: any, container?: HTMLElement | null): void {
 		this.detach();
 		this.viewer = viewer;
+		const root: HTMLElement | undefined = viewer?.viewer;
+		// 输入接管范围 = 该 PDF 的视图容器（优先用调用方传入的 view.containerEl，
+		// 兜底沿 viewer 根节点向上找 .workspace-leaf-content，再兜底根节点自身）
+		this.containerEl =
+			container ??
+			(root?.closest?.('.workspace-leaf-content') as HTMLElement | null | undefined) ??
+			root ??
+			null;
 		this.pages.clear();
 		this.undoStack = [];
 		this.redoStack = [];
@@ -496,7 +510,6 @@ export class InkOverlayEngine {
 		document.addEventListener('lostpointercapture', this.onLostPointerCapture, { capture: true });
 		window.addEventListener('blur', this.onWindowBlur);
 
-		const root: HTMLElement | undefined = viewer?.viewer;
 		if (root) {
 			this.pageObserver = new MutationObserver(() => this.scheduleReconcile());
 			this.pageObserver.observe(root, { childList: true, subtree: true });
@@ -546,6 +559,7 @@ export class InkOverlayEngine {
 		this.surfaces.clear();
 		this.pages.clear();
 		this.viewer = null;
+		this.containerEl = null;
 	}
 
 	get attached(): boolean {
@@ -1307,6 +1321,27 @@ export class InkOverlayEngine {
 	/* ============================ 输入 ============================ */
 
 	/**
+	 * 事件目标是否落在当前绑定的 PDF 视图容器内。
+	 *
+	 * 监听挂在 document capture 上，必须限定接管范围：不设范围的话，切到其他
+	 * 页面后这里仍会把那里的手指触摸当成 PDF 滚动吞掉；PDF 视图卸载重建后，
+	 * 残留的旧监听还会用陈旧 surface 接管新页面的触摸。范围外的事件一律放行。
+	 */
+	private eventInPdfScope(e: Event): boolean {
+		const scope = this.containerEl;
+		const t = e.target as Node | null;
+		if (!scope || !t) return false;
+		try {
+			if (typeof (scope as { contains?: (n: Node) => boolean }).contains === 'function') {
+				return (scope as { contains: (n: Node) => boolean }).contains(t);
+			}
+			return (t as unknown) === (scope as unknown);
+		} catch {
+			return false;
+		}
+	}
+
+	/**
 	 * 事件落在哪一页的覆盖层上。
 	 *
 	 * 笔 / 手指落在页内任意层（我们自己的 canvas、pdf.js 的 canvasWrapper / textLayer /
@@ -1325,7 +1360,9 @@ export class InkOverlayEngine {
 		if (t.closest?.('.fleur-ink-ruler')) {
 			const pe = e as PointerEvent;
 			for (const sf of this.surfaces.values()) {
+				if (sf.el.isConnected === false) continue;
 				const r = sf.el.getBoundingClientRect();
+				if (r.width <= 0 || r.height <= 0) continue;
 				if (pe.clientX >= r.left && pe.clientX <= r.right && pe.clientY >= r.top && pe.clientY <= r.bottom) {
 					return sf;
 				}
@@ -1344,7 +1381,10 @@ export class InkOverlayEngine {
 		const pageEl = t.closest?.('.page[data-page-number]') as HTMLElement | null;
 		if (!pageEl) return null;
 		const n = Number(pageEl.dataset.pageNumber);
-		return this.surfaces.get(n) ?? null;
+		const sf = this.surfaces.get(n);
+		// 必须是同一个页面元素：视图重建后旧 surface 可能仍占着同一页码，
+		// 不校验就会把落笔 / 擦拭画到（或滚到）已卸载的旧 DOM 上
+		return sf && sf.el === pageEl ? sf : null;
 	}
 
 	/** 离给定 client 坐标最近的已挂覆盖层（指滑起于页外空白 / 页间空隙时用它接管滚动）。 */
@@ -1352,7 +1392,11 @@ export class InkOverlayEngine {
 		let best: Surface | null = null;
 		let bestD = Infinity;
 		for (const sf of this.surfaces.values()) {
+			// 只认仍在文档里且有可见包围盒的页：视图隐藏 / 卸载后残留的 surface
+			// 不能继续接管手指滚动（否则会滚一个已脱离文档的容器，表现为滚不动）
+			if (sf.el.isConnected === false) continue;
 			const r = sf.el.getBoundingClientRect();
+			if (r.width <= 0 || r.height <= 0) continue;
 			const dx = clientX < r.left ? r.left - clientX : clientX > r.right ? clientX - r.right : 0;
 			const dy = clientY < r.top ? r.top - clientY : clientY > r.bottom ? clientY - r.bottom : 0;
 			const d = dx * dx + dy * dy;
@@ -1365,6 +1409,9 @@ export class InkOverlayEngine {
 	}
 
 	private onPointerDown = (e: PointerEvent): void => {
+		// 只接管本 PDF 视图容器内的指针：其他页面 / 其他 PDF / 侧边栏 / 悬浮胶囊
+		// 一律放行给原生手势（手指滚动与点击都不受影响）
+		if (!this.eventInPdfScope(e)) return;
 		// 直尺优先：拖尺身 / 旋转把手的事件在这里吃掉，绝不能落进落墨手势
 		//（document capture 比尺子自身的监听先到，短路只能做在这里）。
 		if (this.rulerEl && this.handleRulerDown(e)) return;
@@ -1595,6 +1642,11 @@ export class InkOverlayEngine {
 			return;
 		}
 		if (g.tool.mode === 'scroll') {
+			// 滚动容器已脱离文档（PDF 视图在指滑途中被卸载）：立即收尾，别继续吞事件
+			if (g.scrollEl && g.scrollEl.isConnected === false) {
+				this.finishGesture(false);
+				return;
+			}
 			// 手指滚动：位移先累积、rAF 每帧统一应用一次 —— 120Hz 屏上 pointermove
 			// 密于 vsync，逐事件写 scrollTop 是主线程逐事件重排，顺滑度明显差于
 			// 原生滚动（文本模式的主诉）。合帧后每帧一次写、位移用 coalesced
@@ -1728,6 +1780,8 @@ export class InkOverlayEngine {
 
 	/** 手势期间（笔迹或手指滚动）的 touchmove 一律拦下：touch-action 已是 none，这里兜底防掌压滚动与下拉刷新。 */
 	private onTouchMoveGuard = (e: TouchEvent): void => {
+		// 只拦本 PDF 视图容器内的触摸：其他页面 / 侧边栏等区域原样放行
+		if (!this.eventInPdfScope(e)) return;
 		// 手指拖直尺时 touch-action:none 之外再兜一道（防页面跟着滚）
 		if (this.rulerDrag) {
 			e.preventDefault();
